@@ -3,16 +3,16 @@ name: Windows build
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Tag to release, e.g. v1.2.3 (created at the built commit if missing)'
-        required: false
 
 permissions:
   contents: read
+
+# Only the newest main build may replace the rolling release.
+concurrency:
+  group: pitchline-latest
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -62,24 +62,37 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    env:
-      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: pitchline-windows-x64
           path: dist
-      - name: Publish tagged build
+      - name: Publish the "latest" release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" dist/* --generate-notes --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
-          fi
+          set -euo pipefail
+          {
+            echo "Built automatically from commit `$GITHUB_SHA` on `main`."
+            echo
+            echo "- **pitchline-*-windows-x64-setup.exe**: installs the standalone app and `pitchline.vst3` into `C:\\Program Files\\Common Files\\VST3`."
+            echo "- **pitchline-*-vst3-windows-x64.zip**: the VST3 bundle on its own; unzip into `C:\\Program Files\\Common Files\\VST3`."
+            echo
+            echo "This release is replaced on every push to `main`. Windows binaries are unsigned."
+          } > notes.md
+
+          # Replace the previous release and move the "latest" tag to this commit.
+          gh release delete latest --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh release create latest \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "latest" \
+            --notes-file notes.md \
+            --latest \
+            dist/*-setup.exe \
+            dist/*-vst3-windows-x64.zip
