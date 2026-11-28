@@ -1,13 +1,14 @@
 # pitchline
 
-Pitchline edits pitch and timing in prerecorded audio. It runs as a VST3 effect or a standalone app on Windows and macOS.
+Pitchline edits pitch and timing in prerecorded audio. It runs as a VST3 effect or a standalone app on Windows and macOS, and as an AU effect in Logic Pro and GarageBand on macOS.
 
 ## Bring in a clip
 
 - **In a VST3 host**, insert Pitchline on the track with the clip. With the transport stopped at the clip start, click **Transfer track** and play the section. Stop at the end or click **Finish transfer**. On subsequent passes, Pitchline plays the edited audio in place over the transferred range. If the host stops sending audio callbacks immediately after Stop, click **Finish transfer** to load the audio.
+- **In Logic Pro or GarageBand**, insert the Audio Units version on the track (**Audio Units > Cdbx > pitchline**) and use the same transfer flow. `build-macos.sh` installs it into `~/Library/Audio/Plug-Ins/Components`.
 - **In standalone or when the host cannot transfer**, click **Import audio** or drop an audio file onto the editor. Import accepts mono or stereo WAV, AIFF, FLAC, and Ogg Vorbis. Clips can be up to three minutes and 16 million samples per channel. Use **Export WAV** to save a 24-bit edit at the original sample rate that you can bring back into your DAW.
 
-Pitchline receives audio and transport position from the VST3 host during transfer. This works with a single continuous section of the track. VST3 project state saves the clip reference and edits, so keep imported sources and the WAV files in Pitchline’s application-data **Transfers** folder accessible.
+Pitchline receives audio and transport position from the host during transfer. This works with a single continuous section of the track. Host project state saves the clip reference and edits, so keep imported sources and the WAV files in Pitchline’s application-data **Transfers** folder accessible.
 
 ## Edit pitch and timing
 
@@ -46,9 +47,9 @@ bash build-macos.sh tests
 bash build-macos.sh smoke
 ```
 
-`all` builds the VST3 and standalone targets under `build/<platform>/Pitchline_artefacts/Release/` and runs both test suites. `tests` runs the DSP suite without JUCE. `smoke` checks the processor and editor and regenerates the README screenshots using a synthesized pitch study.
+`all` builds the VST3, AU, and standalone targets under `build/<platform>/Pitchline_artefacts/Release/` and runs both test suites. On macOS it also installs the AU into `~/Library/Audio/Plug-Ins/Components` and writes `dist/pitchline-<version>-macos-<arch>.zip` containing the VST3, AU, and standalone app. `tests` runs the DSP suite without JUCE. `smoke` checks the processor and editor and regenerates the README screenshots using a synthesized pitch study.
 
-[Windows GitHub Actions workflow](.github/workflows/windows.yml) builds and packages the installer and VST3 ZIP on pushes to `main` and pull requests. Each push to `main` replaces the rolling `latest` GitHub release with the tested packages.
+[Windows GitHub Actions workflow](.github/workflows/windows.yml) builds and packages the installer and VST3 ZIP on pushes to `main` and pull requests. Each push to `main` replaces the rolling `latest` GitHub release with the tested packages. The macOS release ZIP is produced locally by `build-macos.sh`.
 
 ## Sources
 

@@ -53,7 +53,7 @@ juce_add_plugin(Pitchline
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
     COPY_PLUGIN_AFTER_BUILD FALSE
-    FORMATS VST3 Standalone
+    FORMATS VST3 AU Standalone
     VST3_CATEGORIES Fx PitchShift)
 
 target_sources(Pitchline PRIVATE Source/PluginProcessor.cpp Source/PluginEditor.cpp)
