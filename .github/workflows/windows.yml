@@ -1,0 +1,79 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      JUCE_VERSION: 8.0.6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        shell: pwsh
+        run: |
+          $juce = Join-Path $env:RUNNER_TEMP 'JUCE'
+          git clone --depth 1 --branch $env:JUCE_VERSION https://github.com/juce-framework/JUCE.git $juce
+          if ($LASTEXITCODE) { throw "JUCE checkout failed ($LASTEXITCODE)" }
+          ./build.ps1 all -Toolchain MSVC -JuceDir $juce
+          "JUCE_DIR=$juce" >> $env:GITHUB_ENV
+      - name: Package installer and VST3
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(Pitchline VERSION ([0-9.]+)').Groups[1].Value
+          if (!$version) { throw 'Missing project version' }
+          $stage = 'dist/stage'
+          $artifacts = 'build/windows-msvc/Pitchline_artefacts'
+          New-Item -ItemType Directory -Force "$stage/Standalone", "$stage/VST3", "$stage/licenses" | Out-Null
+          Copy-Item "$artifacts/Release/Standalone/pitchline.exe" "$stage/Standalone/"
+          Copy-Item "$artifacts/Release/VST3/pitchline.vst3" "$stage/VST3/" -Recurse
+          Copy-Item "$artifacts/JuceLibraryCode/icon.ico" "$stage/pitchline.ico"
+          Copy-Item 'third_party/*-LICENSE.txt' "$stage/licenses/"
+          Copy-Item "$env:JUCE_DIR/LICENSE.md" "$stage/licenses/JUCE-LICENSE.md"
+
+          $iscc = "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe"
+          if (!(Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE) { throw "Inno Setup installation failed ($LASTEXITCODE)" }
+          }
+          & $iscc "/DProductVersion=$version" installer/pitchline.iss
+          if ($LASTEXITCODE) { throw "Installer packaging failed ($LASTEXITCODE)" }
+          Compress-Archive -Path "$stage/VST3/pitchline.vst3", "$stage/licenses" `
+              -DestinationPath "dist/pitchline-$version-vst3-windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pitchline-windows-x64
+          path: |
+            dist/*-setup.exe
+            dist/*-vst3-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pitchline-windows-x64
+          path: dist
+      - name: Publish tagged build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi
