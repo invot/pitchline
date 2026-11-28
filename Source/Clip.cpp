@@ -397,12 +397,34 @@ void renderTiming(Clip& clip)
             return;
         }
 
+        // When the region can't be stretched, keep its audio rather than leaving silence:
+        // the first half stays with the preceding note and the second half leads into
+        // the next one, so breaths and consonants survive large moves.
+        const auto keepEnds = [&]
+        {
+            const int kept = std::min(inputCount, outputCount);
+            const int head = kept / 2, tail = kept - head;
+            const int fade = std::max(1, std::min(int(source.rate * 0.002), head / 4));
+            for (int ch = 0; ch < source.channels; ++ch)
+            {
+                const auto* from = input[size_t(ch)];
+                auto* to = destination[size_t(ch)];
+                for (int i = 0; i < head; ++i)
+                    to[i] = from[i] * std::min(1.0f, float(head - i) / float(fade));
+                for (int i = 0; i < tail; ++i)
+                    to[outputCount - tail + i] = from[inputCount - tail + i] * std::min(1.0f, float(i + 1) / float(fade));
+            }
+        };
+
         // Surround short regions with enough context for the stretcher to prime.
         const double ratio = double(outputCount) / inputCount;
         const int pad = std::max(window, int(std::ceil(window / ratio)));
         const double paddedOutput = outputCount + 2.0 * pad * ratio;
         if (inputCount < window / 6 || paddedOutput > outputCount + 12.0 * window)
+        {
+            keepEnds();
             return;
+        }
         const int outPad = int(std::lround(pad * ratio));
         Samples padded, changed;
         std::array<float*, 2> paddedInput {}, paddedResult {};
@@ -427,6 +449,8 @@ void renderTiming(Clip& clip)
                     destination[size_t(ch)][i] = paddedResult[size_t(ch)][outPad + i] * fade;
                 }
             }
+        else
+            keepEnds();
     };
 
     double sourceEnd = 0.0, end = 0.0;

@@ -64,6 +64,48 @@ void checkClipAudio()
         check(shift > 0.025 && shift > 5.0 * amplitude(output, source), "each chord tone shifts an octave");
     }
 }
+
+double energy(const std::vector<float>& samples, double from, double to)
+{
+    double sum = 0.0;
+    for (auto i = size_t(from * fixture::rate); i < size_t(to * fixture::rate); ++i)
+        sum += double(samples[i]) * samples[i];
+    return sum;
+}
+
+void checkGapAudio()
+{
+    // An unvoiced burst, like a consonant, sits in the short gap between two notes.
+    auto recording = std::make_shared<pitchline::Recording>();
+    recording->audio[0].assign(size_t(fixture::rate * 1.2), 0.0f);
+    auto& audio = recording->audio[0];
+    for (auto i = size_t(0.1 * fixture::rate); i < size_t(0.8 * fixture::rate); ++i)
+        audio[i] = float(0.3 * std::sin(2.0 * std::numbers::pi * 220.0 * double(i) / fixture::rate));
+    unsigned noise = 1;
+    for (auto i = size_t(0.40 * fixture::rate); i < size_t(0.43 * fixture::rate); ++i)
+    {
+        noise = noise * 1664525u + 1013904223u;
+        audio[i] = float(int(noise >> 9) - (1 << 22)) / float(1 << 22) * 0.3f;
+    }
+    pitchline::Clip clip {recording, {{0.1, 0.4, 0.1, 0.4, 57.0f}, {0.43, 0.8, 0.43, 0.8, 57.0f}}, {}, {}};
+    const double original = energy(audio, 0.40, 0.43);
+
+    // Moving the second note stretches the 30 ms gap past the stretcher's ratio limit.
+    clip.notes[1].start = 0.65;
+    clip.notes[1].end = 1.02;
+    pitchline::renderTiming(clip);
+    check(clip.retimed && energy((*clip.retimed)[0], 0.40, 0.65) > 0.5 * original,
+          "a heavily stretched gap keeps its unvoiced audio");
+
+    // A gap shorter than the stretcher can prime on keeps its audio when it is widened.
+    clip.notes = {{0.1, 0.4, 0.1, 0.4, 57.0f}, {0.403, 0.8, 0.403, 0.8, 57.0f}};
+    const double sliver = energy(audio, 0.400, 0.403);
+    clip.notes[1].start = 0.42;
+    clip.notes[1].end = 0.817;
+    pitchline::renderTiming(clip);
+    check(clip.retimed && energy((*clip.retimed)[0], 0.40, 0.42) > 0.5 * sliver,
+          "a very short gap keeps its audio when widened");
+}
 }
 
 int main()
@@ -155,5 +197,6 @@ int main()
         check(std::abs(originalFrequency - movedFrequency) < 12.0 && movedFrequency > 150.0, "stretching keeps the note's pitch");
     }
     checkClipAudio();
+    checkGapAudio();
     return failures == 0 ? 0 : 1;
 }

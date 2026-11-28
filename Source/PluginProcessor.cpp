@@ -279,10 +279,14 @@ void PitchlineProcessor::quantizeNotes()
     if (const auto current = getClip())
     {
         auto clip = *current;
-        if (pitchline::quantizeTiming(clip, timingGrid(clip)))
+        const auto grid = timingGrid(clip);
+        if (pitchline::quantizeTiming(clip, grid))
             editClip(std::move(clip), true);
+        else if (std::all_of(clip.notes.begin(), clip.notes.end(), [&](const pitchline::Note& note) {
+                     return std::abs(grid.snap(note.start) - note.start) <= 1.0e-7; }))
+            setStatus("Every note already starts on the grid.");
         else
-            setStatus("No note starts can move to the nearest grid line.");
+            setStatus("The remaining notes have no room to reach the nearest grid line.");
     }
 }
 

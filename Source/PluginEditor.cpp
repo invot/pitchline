@@ -690,7 +690,15 @@ void PitchlineEditor::chooseFile(bool save)
     if (save && !clip)
         return;
     auto location = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
-    if (clip)
+    if (clip && clip->placement)
+    {
+        // Transferred audio lives in the app-data Transfers folder under a generated
+        // name, so start somewhere the user will find again instead.
+        if (save)
+            location = location.getChildFile(juce::File::createLegalFileName(
+                juce::String::fromUTF8(clip->recording->name.c_str())) + "-pitchline.wav");
+    }
+    else if (clip)
     {
         // Start beside the current clip, which is usually where related audio lives.
         const auto source = juce::File(juce::String::fromUTF8(clip->recording->path.c_str()));
