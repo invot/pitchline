@@ -1,4 +1,4 @@
-name: Windows build
+name: Windows and macOS builds
 
 on:
   push:
@@ -62,9 +62,51 @@ jobs:
             dist/*-vst3-windows-x64.zip
           if-no-files-found: error
 
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      JUCE_MACOS_SHA256: 89e32f3d989d43e87bec3bac82bb6ea19e58d96b14853c41a8151071598ba613
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache JUCE
+        id: juce-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/JUCE-8.0.6
+          key: juce-macos-${{ env.JUCE_MACOS_SHA256 }}
+      - name: Download JUCE 8.0.6
+        if: steps.juce-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o juce.zip https://github.com/juce-framework/JUCE/archive/refs/tags/8.0.6.zip
+          echo "$JUCE_MACOS_SHA256  juce.zip" | shasum -a 256 -c -
+          unzip -q juce.zip
+          rm juce.zip
+      - name: Run DSP tests
+        run: PITCHLINE_JUCE_DIR="$RUNNER_TEMP/JUCE-8.0.6" bash build-macos.sh tests 4
+      - name: Build and package macOS bundles
+        run: PITCHLINE_JUCE_DIR="$RUNNER_TEMP/JUCE-8.0.6" bash build-macos.sh build 4
+      - name: Run processor and editor smoke checks
+        run: PITCHLINE_JUCE_DIR="$RUNNER_TEMP/JUCE-8.0.6" bash build-macos.sh smoke 4
+      - name: Check Audio Unit metadata
+        run: |
+          set -euo pipefail
+          plist=dist/pitchline.component/Contents/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :AudioComponents:0:type' "$plist")" = 'aufx'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :AudioComponents:0:subtype' "$plist")" = 'PtLn'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :AudioComponents:0:manufacturer' "$plist")" = 'Cdbx'
+      - name: Upload macOS downloads
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: dist/pitchline-macOS.zip
+          if-no-files-found: error
+
   release:
-    needs: build
-    if: github.event_name != 'pull_request'
+    needs: [build, macos]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -73,18 +115,24 @@ jobs:
         with:
           name: pitchline-windows-x64
           path: dist
+      - name: Collect macOS downloads
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dist
+          path: dist
       - name: Publish the "latest" release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           {
-            echo "Built automatically from commit `$GITHUB_SHA` on `main`."
+            echo "Built automatically from commit \`$GITHUB_SHA\` on \`main\`."
             echo
-            echo "- **pitchline-*-windows-x64-setup.exe**: installs the standalone app and `pitchline.vst3` into `C:\\Program Files\\Common Files\\VST3`."
-            echo "- **pitchline-*-vst3-windows-x64.zip**: the VST3 bundle on its own; unzip into `C:\\Program Files\\Common Files\\VST3`."
+            echo "- **pitchline-*-windows-x64-setup.exe**: installs the standalone app and \`pitchline.vst3\` into \`C:\\Program Files\\Common Files\\VST3\`."
+            echo "- **pitchline-*-vst3-windows-x64.zip**: the VST3 bundle on its own; unzip into \`C:\\Program Files\\Common Files\\VST3\`."
+            echo "- **pitchline-macOS.zip** contains the VST3, Audio Unit, and standalone app for Apple Silicon and Intel. Install the .component in ~/Library/Audio/Plug-Ins/Components for Logic Pro and GarageBand."
             echo
-            echo "This release is replaced on every push to `main`. Windows binaries are unsigned."
+            echo "This release is replaced on every push to \`main\`. Windows binaries are unsigned."
           } > notes.md
 
           # Replace the previous release and move the "latest" tag to this commit.
@@ -96,4 +144,5 @@ jobs:
             --notes-file notes.md \
             --latest \
             dist/*-setup.exe \
-            dist/*-vst3-windows-x64.zip
+            dist/*-vst3-windows-x64.zip \
+            dist/pitchline-macOS.zip

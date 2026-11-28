@@ -39,17 +39,47 @@ On Windows, use the sibling MinGW toolchain or Visual Studio 2022 with the C++ d
 .\build.ps1 smoke
 ```
 
-On macOS, install the Xcode command-line tools and run the build script with Bash.
+### macOS
+
+Download `pitchline-macOS.zip` for macOS 11 or later on Apple Silicon or Intel.
+It contains the VST3, Audio Unit, and standalone app. The bundles are ad-hoc
+signed. [Latest release](https://github.com/invot/pitchline/releases/latest)
+
+- For Logic Pro and GarageBand, copy the complete `pitchline.component` to
+  `~/Library/Audio/Plug-Ins/Components/`, then reopen the host. To validate the
+  installed Audio Unit in Terminal, run `auval -v aufx PtLn Cdbx`.
+- For VST3 hosts, copy `pitchline.vst3` to `~/Library/Audio/Plug-Ins/VST3/` and rescan.
+- To run the standalone app, open `pitchline.app` or copy it to `/Applications`.
+
+Running `bash build-macos.sh` or `bash build-macos.sh all` also runs both test
+suites and installs the AU in your user Components directory. Use `build` to
+package the bundles without installing them.
+
+To build locally, install the Xcode Command Line Tools (`xcode-select --install`),
+CMake 3.22 or later, and JUCE 8.0.6. Set `PITCHLINE_JUCE_DIR` to an existing JUCE
+checkout or use `.tools/JUCE-8.0.6`.
 
 ```sh
-bash build-macos.sh
-bash build-macos.sh tests
-bash build-macos.sh smoke
+git clone --depth 1 --branch 8.0.6 https://github.com/juce-framework/JUCE.git .tools/JUCE-8.0.6
 ```
 
-`all` builds the VST3, AU, and standalone targets under `build/<platform>/Pitchline_artefacts/Release/` and runs both test suites. On macOS it also installs the AU into `~/Library/Audio/Plug-Ins/Components` and writes `dist/pitchline-<version>-macos-<arch>.zip` containing the VST3, AU, and standalone app. `tests` runs the DSP suite without JUCE. `smoke` checks the processor and editor and regenerates the README screenshots using a synthesized pitch study.
+```sh
+bash build-macos.sh build       # build and package all three formats
+bash build-macos.sh tests       # run the headless checks; JUCE is optional
+bash build-macos.sh smoke       # run the editor checks and render screenshots
+bash build-macos.sh clean build # remove the macOS build tree before building
+```
 
-[Windows GitHub Actions workflow](.github/workflows/windows.yml) builds and packages the installer and VST3 ZIP on pushes to `main` and pull requests. Each push to `main` replaces the rolling `latest` GitHub release with the tested packages. The macOS release ZIP is produced locally by `build-macos.sh`.
+The bundles are under `build/macos/Pitchline_artefacts/Release/` in `VST3/`, `AU/`,
+and `Standalone/`. The script copies the Audio Unit to `dist/pitchline.component`
+and writes `dist/pitchline-macOS.zip`. Set `PITCHLINE_MACOS_ARCHITECTURES=arm64` or
+`x86_64` for a single-architecture build. Set `JOBS` or pass a job count as the
+second argument to control build parallelism. `MACOSX_DEPLOYMENT_TARGET` defaults
+to `11.0`.
+
+The [GitHub Actions workflow](.github/workflows/windows.yml) builds the Windows
+and macOS packages on pushes to `main` and pull requests. Successful pushes
+to `main` replace the rolling `latest` release.
 
 ## Sources
 
