@@ -16,7 +16,7 @@ std::vector<float> render(pitchline::Settings settings, int blockSize, double ph
 {
     pitchline::PitchEngine engine;
     engine.prepare(fixture::rate, 1);
-    std::vector<float> audio(size_t(fixture::rate));
+    std::vector<float> audio(size_t(fixture::rate), 0.0f);
     for (size_t i = 0; i < audio.size(); ++i)
         audio[i] = float(0.25 * std::sin(2.0 * std::numbers::pi * 220.0 * double(i) / fixture::rate));
     for (int offset = 0; offset < int(audio.size()); offset += blockSize)
@@ -50,7 +50,7 @@ void checkClipAudio()
     pitchline::Correction correction;
     correction.polyphonic = true;
     correction.transpose = 12.0f;
-    std::vector<float> output(size_t(fixture::rate));
+    std::vector<float> output(size_t(fixture::rate), 0.0f);
     float* channels[] {output.data()};
     voice.render(clip, correction, channels, int(output.size()));
     for (int note : {48, 55, 64})
