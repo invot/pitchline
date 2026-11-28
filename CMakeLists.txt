@@ -47,10 +47,10 @@ juce_add_plugin(Pitchline
     PLUGIN_MANUFACTURER_CODE Cdbx
     PLUGIN_CODE PtLn
     PRODUCT_NAME "pitchline"
-    DESCRIPTION "Pitch modulation effect"
+    DESCRIPTION "Pitch and timing editor for prerecorded audio"
     ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Assets/icon.svg"
     IS_SYNTH FALSE
-    NEEDS_MIDI_INPUT TRUE
+    NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
     COPY_PLUGIN_AFTER_BUILD FALSE
     FORMATS VST3 Standalone

@@ -9,9 +9,10 @@ on:
 permissions:
   contents: read
 
-# Only the newest main build may replace the rolling release.
+# Only the newest main build may replace the rolling release. Pull requests
+# get their own group so they never cancel a main build.
 concurrency:
-  group: pitchline-latest
+  group: ${{ github.event_name == 'pull_request' && format('pitchline-pr-{0}', github.ref) || 'pitchline-latest' }}
   cancel-in-progress: true
 
 jobs:

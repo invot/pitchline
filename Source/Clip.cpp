@@ -187,7 +187,8 @@ void analyze(Recording& recording)
         recording.trace[i] = midiFromWindow(mono, int(i * 80));
     identifyNotes(recording);
 
-    const size_t bins = std::min(size_t(2048), left.size());
+    // Fine enough to draw a few seconds of a long clip across the editor width.
+    const size_t bins = std::min(left.size(), std::max(size_t(2048), size_t(recording.duration() * waveformRate)));
     recording.waveform.resize(bins);
     for (size_t bin = 0; bin < bins; ++bin)
     {
@@ -220,14 +221,20 @@ double Clip::sourceTime(double seconds) const noexcept
                    previous ? previous->sourceEnd : 0.0, it == notes.end() ? recording->duration() : it->sourceStart);
 }
 
-float Clip::sample(int channel, double seconds) const noexcept
+float Clip::sample(int channel, double seconds, bool useTimingEdits) const noexcept
 {
-    const auto& buffer = (retimed ? *retimed : recording->audio)[size_t(std::min(channel, recording->channels - 1))];
+    const auto& buffer = (useTimingEdits && retimed ? *retimed : recording->audio)
+        [size_t(std::min(channel, recording->channels - 1))];
     const double index = seconds * recording->rate;
     if (index < 0.0 || index >= double(buffer.size()))
         return 0.0f;
     const auto i = size_t(index);
     return std::lerp(buffer[i], i + 1 < buffer.size() ? buffer[i + 1] : 0.0f, float(index - double(i)));
+}
+
+double TimingGrid::snap(double time) const noexcept
+{
+    return step > 0.0 ? origin + std::round((time - origin) / step) * step : time;
 }
 
 int targetNote(const Note& note, const Correction& settings) noexcept
@@ -304,6 +311,34 @@ bool updateTiming(Clip& clip, size_t index, double start, double end)
     note.start = nextStart;
     note.end = nextStart + width;
     return true;
+}
+
+bool quantizeTiming(Clip& clip, const TimingGrid& grid)
+{
+    if (grid.step <= 0.0)
+        return false;
+
+    bool changed = false;
+    const auto moveTowardsGrid = [&](size_t index, bool moveEarlier)
+    {
+        auto& note = clip.notes[index];
+        const auto start = grid.snap(note.start);
+        const auto delta = start - note.start;
+        if (std::abs(delta) <= 1.0e-7 || (delta < 0.0) != moveEarlier)
+            return;
+
+        const auto lower = index == 0 ? 0.0 : clip.notes[index - 1].end;
+        const auto upper = index + 1 == clip.notes.size() ? clip.recording->duration() : clip.notes[index + 1].start;
+        if (start >= lower - 1.0e-7 && note.end + delta <= upper + 1.0e-7)
+            changed |= updateTiming(clip, index, start, note.end + delta);
+    };
+
+    // Move notes that can make room for their neighbours first.
+    for (size_t i = 0; i < clip.notes.size(); ++i)
+        moveTowardsGrid(i, true);
+    for (size_t i = clip.notes.size(); i > 0; --i)
+        moveTowardsGrid(i - 1, false);
+    return changed;
 }
 
 bool validNotes(const Clip& clip) noexcept
@@ -416,44 +451,50 @@ void ClipVoice::prepare(double sampleRate, int count)
 
 void ClipVoice::start(double seconds)
 {
-    position = startTime = seconds;
+    frame = startFrame = std::llround(seconds * rate);
     countdown = 0;
     engine.reset();
 }
 
-void ClipVoice::render(const Clip& clip, const Correction& correction, float* const* destination, int count)
+void ClipVoice::render(const Clip& clip, const Correction& correction, float* const* destination, int count, bool loop)
 {
     Settings settings;
     settings.smoothMs = 2.0f;
     settings.preserveFormants = correction.preserveFormants && !correction.polyphonic;
+    const auto clipFrames = std::max<int64_t>(1, std::llround(clip.recording->duration() * rate));
     for (int offset = 0; offset < count;)
     {
+        const auto sourceFrame = loop ? frame % clipFrames : frame;
+        const double sourceTime = double(sourceFrame) / rate;
+        const int untilWrap = loop ? int(std::min<int64_t>(count + 1, clipFrames - sourceFrame)) : count;
         if (countdown == 0)
         {
             countdown = 32;
-            shift = pitchCorrection(clip, position, correction);
+            shift = pitchCorrection(clip, sourceTime, correction);
         }
         settings.pitch = shift;
-        const int chunk = std::min(count - offset, countdown);
+        const int chunk = std::min({count - offset, countdown, untilWrap});
         std::array<float*, 2> output {};
         for (int ch = 0; ch < channels; ++ch)
             output[size_t(ch)] = destination[ch] + offset;
         for (int i = 0; i < chunk; ++i)
         {
-            const auto* note = clip.noteAt(position);
+            const double time = double(sourceFrame + i) / rate;
+            const auto* note = correction.polyphonic ? nullptr : clip.noteAt(time);
             float gain = 1.0f;
             if (note != nullptr && note->muted)
-                gain = 1.0f - float(std::clamp(200.0 * std::min(position - note->start, note->end - position), 0.0, 1.0));
+                gain = 1.0f - float(std::clamp(200.0 * std::min(time - note->start, note->end - time), 0.0, 1.0));
             if (channels == 1 && clip.recording->channels == 2)
-                output[0][i] = (clip.sample(0, position) + clip.sample(1, position)) * (0.5f * gain);
+                output[0][i] = (clip.sample(0, time, !correction.polyphonic)
+                                + clip.sample(1, time, !correction.polyphonic)) * (0.5f * gain);
             else
                 for (int ch = 0; ch < channels; ++ch)
-                    output[size_t(ch)][i] = clip.sample(ch, position) * gain;
-            position += 1.0 / rate;
+                    output[size_t(ch)][i] = clip.sample(ch, time, !correction.polyphonic) * gain;
         }
         engine.process(output.data(), chunk, settings);
         offset += chunk;
-        countdown -= chunk;
+        frame += chunk;
+        countdown = chunk == untilWrap && loop ? 0 : countdown - chunk;
     }
 }
 }

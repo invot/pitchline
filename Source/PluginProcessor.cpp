@@ -8,13 +8,31 @@
 namespace
 {
 constexpr int previewBlock = 256;
+constexpr int maxClipSamples = 16000000;
+constexpr double maxClipSeconds = 180.0;
 const juce::Identifier clipTag {"CLIP"};
 const juce::Identifier noteTag {"NOTE"};
+
+std::optional<int64_t> timelineFrame(const juce::AudioPlayHead::PositionInfo& position, double rate)
+{
+    if (const auto samples = position.getTimeInSamples())
+        return *samples;
+    if (const auto seconds = position.getTimeInSeconds(); seconds && std::isfinite(*seconds) && std::abs(*seconds) < 1.0e9)
+        return std::llround(*seconds * rate);
+    return std::nullopt;
+}
 
 juce::ValueTree clipState(const pitchline::Clip& clip)
 {
     juce::ValueTree tree(clipTag);
     tree.setProperty("path", juce::String::fromUTF8(clip.recording->path.c_str()), nullptr);
+    tree.setProperty("name", juce::String::fromUTF8(clip.recording->name.c_str()), nullptr);
+    if (clip.placement)
+    {
+        tree.setProperty("trackStart", clip.placement->start, nullptr);
+        tree.setProperty("trackTempo", clip.placement->bpm, nullptr);
+        tree.setProperty("trackBeat", clip.placement->ppq, nullptr);
+    }
     for (const auto& note : clip.notes)
     {
         juce::ValueTree node(noteTag);
@@ -34,6 +52,15 @@ void restoreNotes(pitchline::Clip& clip, const juce::ValueTree& tree)
 {
     if (!tree.isValid())
         return;
+    if (tree.hasProperty("trackStart"))
+    {
+        const auto start = double(tree["trackStart"]);
+        const auto tempo = double(tree["trackTempo"]);
+        const auto beat = double(tree["trackBeat"]);
+        if (std::isfinite(start) && std::abs(start) < 1.0e9)
+            clip.placement = pitchline::Placement {start, std::isfinite(tempo) && tempo >= 1.0 ? tempo : 0.0,
+                                                  std::isfinite(beat) ? beat : 0.0};
+    }
     auto original = std::move(clip.notes);
     for (const auto& node : tree)
         if (node.hasType(noteTag))
@@ -45,6 +72,11 @@ void restoreNotes(pitchline::Clip& clip, const juce::ValueTree& tree)
 
 std::shared_ptr<pitchline::Recording> readRecording(const juce::File& file, juce::String& error)
 {
+    if (!file.existsAsFile())
+    {
+        error = "Couldn't find " + file.getFileName() + ". Import it again to restore the saved note edits.";
+        return {};
+    }
     juce::AudioFormatManager formats;
     formats.registerBasicFormats();
     std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
@@ -59,7 +91,7 @@ std::shared_ptr<pitchline::Recording> readRecording(const juce::File& file, juce
         error = "Choose non-empty mono or stereo audio at 8 to 384 kHz.";
         return {};
     }
-    if (reader->lengthInSamples > 16000000 || double(reader->lengthInSamples) / reader->sampleRate > 180.0)
+    if (reader->lengthInSamples > maxClipSamples || double(reader->lengthInSamples) / reader->sampleRate > maxClipSeconds)
     {
         error = "Clips can be up to 3 minutes and 16 million samples per channel.";
         return {};
@@ -128,19 +160,47 @@ bool writeWave(const juce::File& file, const pitchline::Clip& clip, const pitchl
     writer.reset();
     return temp.overwriteTargetFileWithTemporary();
 }
+
+bool writeTransfer(const juce::File& file, const pitchline::Recording& recording)
+{
+    juce::TemporaryFile temp(file);
+    auto stream = temp.getFile().createOutputStream();
+    if (!stream)
+        return false;
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::AudioFormatWriter> writer(wav.createWriterFor(stream.get(), recording.rate,
+                                                     unsigned(recording.channels), 32, {}, 0));
+    if (!writer)
+        return false;
+    stream.release();
+    const float* channels[] {recording.audio[0].data(), recording.audio[1].data()};
+    if (!writer->writeFromFloatArrays(channels, recording.channels, int(recording.audio[0].size())) || !writer->flush())
+        return false;
+    writer.reset();
+    return temp.overwriteTargetFileWithTemporary();
+}
 }
 
-PitchlineProcessor::PitchlineProcessor()
+PitchlineProcessor::PitchlineProcessor(juce::File directory)
     : AudioProcessor(BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
                                       .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      state(*this, nullptr, "PITCHLINE", parameters())
+      state(*this, nullptr, "PITCHLINE", parameters()),
+      transferDirectory(directory == juce::File{}
+                        ? juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                              .getChildFile("Pitchline").getChildFile("Transfers")
+                        : std::move(directory))
 {
-    for (int i = 0; i < pitchline::pointCount; ++i)
-        points[size_t(i)] = state.getRawParameterValue(pointID(i));
+    if (!canTransfer())
+    {
+        auto layout = getBusesLayout();
+        layout.inputBuses.set(0, juce::AudioChannelSet::disabled());
+        setBusesLayout(layout);
+    }
 }
 
 PitchlineProcessor::~PitchlineProcessor()
 {
+    stopTimer();
     ++revision;
     jobs.removeAllJobs(true, -1);
     cancelPendingUpdate();
@@ -157,50 +217,31 @@ juce::AudioProcessorValueTreeState::ParameterLayout PitchlineProcessor::paramete
     const auto scalar = [&](const char* id, const char* name, float low, float high, float step, float initial, const char* unit)
     {
         result.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID {id, 1}, name,
-            juce::NormalisableRange<float>(low, high, step), initial, juce::AudioParameterFloatAttributes().withLabel(unit)));
+                   juce::NormalisableRange<float>(low, high, step), initial, juce::AudioParameterFloatAttributes().withLabel(unit)));
     };
-    const auto choice = [&](const char* id, const char* name, juce::StringArray options, int initial = 0)
+    const auto choice = [&](const char* id, const char* name, juce::StringArray options)
     {
-        result.add(std::make_unique<juce::AudioParameterChoice>(juce::ParameterID {id, 1}, name, std::move(options), initial));
+        result.add(std::make_unique<juce::AudioParameterChoice>(juce::ParameterID {id, 1}, name, std::move(options), 0));
     };
-    const auto toggle = [&](const char* id, const char* name, bool initial)
-    {
-        result.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID {id, 1}, name, initial));
-    };
-
-    scalar("pitch", "Pitch", -24.0f, 24.0f, 1.0f, 0.0f, "st");
-    scalar("fine", "Fine tune", -100.0f, 100.0f, 1.0f, 0.0f, "ct");
-    scalar("depth", "Curve depth", 0.0f, 100.0f, 0.1f, 100.0f, "%");
-    scalar("smooth", "Curve smoothing", 0.0f, 100.0f, 0.1f, 5.0f, "ms");
-    scalar("mix", "Shape mix", 0.0f, 100.0f, 0.1f, 100.0f, "%");
-    scalar("gain", "Shape output", -24.0f, 12.0f, 0.1f, 0.0f, "dB");
-    scalar("freeHz", "Free rate", 0.05f, 20.0f, 0.01f, 2.0f, "Hz");
-    scalar("formant", "Shape formants", -12.0f, 12.0f, 0.1f, 0.0f, "st");
-    scalar("grain", "Grain size", 8.0f, 70.0f, 0.1f, 30.0f, "ms");
-    choice("mode", "Shape algorithm", {"Spectral", "Grain"});
-    choice("timing", "Clock source", {"Host sync", "Free", "MIDI restart"});
-    choice("cycle", "Cycle length", {"1/16", "1/8", "1/4", "1/2", "1 bar", "2 bars", "4 bars"}, 2);
-    choice("range", "Curve range", {juce::String::fromUTF8("±3 st"), juce::String::fromUTF8("±12 st"),
-                                      juce::String::fromUTF8("±24 st")}, 1);
-    toggle("oneShot", "One shot", false);
-    toggle("shapeFormants", "Preserve shape formants", false);
-    for (int i = 0; i < pitchline::pointCount; ++i)
-        result.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID {pointID(i), 1},
-            "Curve point " + juce::String(i + 1), -1.0f, 1.0f, 0.0f));
-
-    scalar("center", "Clip centering", 0.0f, 100.0f, 1.0f, 80.0f, "%");
-    scalar("variance", "Clip pitch variance", 0.0f, 200.0f, 1.0f, 75.0f, "%");
-    scalar("edges", "Clip edge rounding", 0.0f, 150.0f, 0.1f, 28.0f, "ms");
+    scalar("center", "Note center", 0.0f, 100.0f, 1.0f, 80.0f, "%");
+    scalar("variance", "Pitch variance", 0.0f, 200.0f, 1.0f, 75.0f, "%");
+    scalar("edges", "Edge rounding", 0.0f, 150.0f, 0.1f, 28.0f, "ms");
     scalar("clipShift", "Clip transpose", -24.0f, 24.0f, 0.01f, 0.0f, "st");
-    choice("clipMode", "Clip algorithm", {"Vocal tuning", "Polyphonic shift"});
+    choice("clipMode", "Processing mode", {"Auto-Tune", "Pitch Shift"});
     choice("key", "Clip key", {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"});
     choice("scale", "Clip scale", {"Chromatic", "Major", "Minor"});
-    toggle("clipFormants", "Preserve vocal formants", true);
+    result.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID {"clipFormants", 1}, "Preserve vocal formants", true));
+    result.add(std::make_unique<juce::AudioParameterChoice>(juce::ParameterID {"grid", 1}, "Timing grid",
+               juce::StringArray {"Off", "1/8", "1/16"}, 0, juce::AudioParameterChoiceAttributes().withAutomatable(false)));
+    result.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID {"gridTempo", 1}, "Timing grid tempo",
+               juce::NormalisableRange<float>(20.0f, 400.0f, 0.1f), 120.0f,
+               juce::AudioParameterFloatAttributes().withLabel("BPM").withAutomatable(false)));
+    result.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID {"loopClip", 1}, "Loop clip", false,
+               juce::AudioParameterBoolAttributes().withAutomatable(false)));
     return result;
 }
 
 float PitchlineProcessor::value(const juce::String& id) const { return state.getRawParameterValue(id)->load(); }
-juce::String PitchlineProcessor::pointID(int index) { return "point" + juce::String(index); }
 
 void PitchlineProcessor::setValue(const juce::String& id, float next)
 {
@@ -212,171 +253,394 @@ void PitchlineProcessor::setValue(const juce::String& id, float next)
     }
 }
 
-pitchline::Curve PitchlineProcessor::curve() const
-{
-    pitchline::Curve result {};
-    for (size_t i = 0; i < points.size(); ++i)
-        result[i] = points[i]->load(std::memory_order_relaxed);
-    return result;
-}
-
-void PitchlineProcessor::setPattern(int index)
-{
-    const auto shape = pitchline::pattern(index);
-    for (int i = 0; i < pitchline::pointCount; ++i)
-        setValue(pointID(i), shape[size_t(i)]);
-}
-
 pitchline::Correction PitchlineProcessor::correction() const
 {
     return {value("center") * 0.01f, value("variance") * 0.01f, value("edges"), value("clipShift"),
             int(value("key")), pitchline::Scale(int(value("scale"))), value("clipMode") > 0.5f, value("clipFormants") > 0.5f};
 }
 
+pitchline::TimingGrid PitchlineProcessor::timingGrid(const pitchline::Clip& clip) const
+{
+    const auto division = int(value("grid"));
+    if (division == 0)
+        return {};
+
+    const bool capturedTempo = clip.placement && clip.placement->bpm > 0.0;
+    const auto tempo = capturedTempo ? clip.placement->bpm : double(value("gridTempo"));
+    const auto beats = division == 1 ? 0.5 : 0.25;
+    const auto firstBeat = capturedTempo ? clip.placement->ppq : 0.0;
+    return {beats * 60.0 / tempo, -std::remainder(firstBeat, beats) * 60.0 / tempo};
+}
+
+void PitchlineProcessor::quantizeNotes()
+{
+    if (correction().polyphonic || busy.load())
+        return;
+    if (const auto current = getClip())
+    {
+        auto clip = *current;
+        if (pitchline::quantizeTiming(clip, timingGrid(clip)))
+            editClip(std::move(clip), true);
+        else
+            setStatus("No note starts can move to the nearest grid line.");
+    }
+}
+
 bool PitchlineProcessor::isBusesLayoutSupported(const BusesLayout& layout) const
 {
+    const auto in = layout.getMainInputChannelSet();
     const auto out = layout.getMainOutputChannelSet();
     return (out == juce::AudioChannelSet::mono() || out == juce::AudioChannelSet::stereo())
-            && out == layout.getMainInputChannelSet();
+            && (canTransfer() ? in == out : in.isDisabled());
 }
 
 void PitchlineProcessor::prepareToPlay(double rate, int)
 {
-    sampleRate = rate;
-    const int channels = getTotalNumOutputChannels();
-    pitchEngine.prepare(rate, channels);
-    clipVoice.prepare(rate, channels);
-    setLatencySamples(pitchEngine.latency());
-    wasPlaying = false;
+    sampleRate.store(rate);
+    clipVoice.prepare(rate, getTotalNumOutputChannels());
+    setLatencySamples(clipVoice.latency());
+    for (auto& channel : dryDelay)
+        channel.resize(size_t(clipVoice.latency()));
     playing.store(false);
+    reset();
 }
 
-void PitchlineProcessor::releaseResources() { playing.store(false); }
-void PitchlineProcessor::reset() { pitchEngine.reset(); clipVoice.start(playhead.load()); wasPlaying = false; }
+void PitchlineProcessor::releaseResources()
+{
+    playing.store(false);
+    hostPlayback.store(false);
+    const juce::SpinLock::ScopedLockType lock(transferLock);
+    if (transfer.load() == TransferState::recording)
+        transfer.store(TransferState::ready);
+}
 
-void PitchlineProcessor::processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi) { process(audio, midi, false); }
-void PitchlineProcessor::processBlockBypassed(juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi) { process(audio, midi, true); }
+void PitchlineProcessor::reset()
+{
+    for (auto& channel : dryDelay)
+        std::fill(channel.begin(), channel.end(), 0.0f);
+    delayIndex = 0;
+    wasPlaying = false;
+    expectedHostFrame.reset();
+    trackVoiceStart.reset();
+}
 
-void PitchlineProcessor::process(juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi, bool bypassed)
+void PitchlineProcessor::processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi)
+{
+    midi.clear();
+    process(audio, false);
+}
+
+void PitchlineProcessor::processBlockBypassed(juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi)
+{
+    midi.clear();
+    process(audio, true);
+}
+
+void PitchlineProcessor::process(juce::AudioBuffer<float>& audio, bool bypassed)
 {
     juce::ScopedNoDenormals noDenormals;
-    const bool shape = !bypassed && !clipView.load(std::memory_order_relaxed);
-    constexpr std::array<float, 3> ranges {3.0f, 12.0f, 24.0f};
-    pitchline::Settings settings;
-    settings.curve = curve();
-    settings.range = ranges[size_t(value("range"))];
-    settings.mode = pitchline::Mode(int(value("mode")));
-    settings.pitch = value("pitch") + value("fine") * 0.01f;
-    settings.depth = value("depth") * 0.01f;
-    settings.smoothMs = value("smooth");
-    settings.mix = shape ? value("mix") * 0.01f : 0.0f;
-    settings.gain = shape ? juce::Decibels::decibelsToGain(value("gain")) : 1.0f;
-    settings.formant = value("formant");
-    settings.grainMs = value("grain");
-    settings.preserveFormants = value("shapeFormants") > 0.5f;
+    const auto* host = getPlayHead();
+    const auto position = host != nullptr ? host->getPosition() : juce::nullopt;
+    const auto rate = sampleRate.load();
+    const auto hostFrame = position && position->getIsPlaying() ? timelineFrame(*position, rate) : std::nullopt;
+    const bool clipChanged = syncClip();
+    const auto transferring = transfer.load() != TransferState::idle;
+    const bool linked = !bypassed && !transferring && audioClip && audioClip->placement && hostFrame;
+    if (linked && expectedHostFrame != hostFrame)
+        reset();
+    else if (!linked || clipChanged)
+        trackVoiceStart.reset();
+    expectedHostFrame = linked ? std::optional(*hostFrame + audio.getNumSamples()) : std::nullopt;
 
-    const auto playheadSource = getPlayHead();
-    const auto position = playheadSource != nullptr ? playheadSource->getPosition() : juce::nullopt;
-    const auto hostBpm = position ? position->getBpm() : juce::nullopt;
-    const auto signature = position ? position->getTimeSignature() : juce::nullopt;
-    const int timing = int(value("timing"));
-    const int cycle = int(value("cycle"));
-    const double bar = signature && signature->numerator > 0 && signature->denominator > 0
-        ? 4.0 * signature->numerator / signature->denominator : 4.0;
-    const double barsPerCycle = double(1 << std::max(0, cycle - 4));
-    const double beats = cycle < 4 ? 0.25 * (1 << cycle) : bar * barsPerCycle;
-    const double bpm = hostBpm && std::isfinite(*hostBpm) && *hostBpm > 0.0 ? *hostBpm : 0.0;
-    displayBpm.store(timing != 1 ? bpm : 0.0, std::memory_order_relaxed);
-    pitchline::Clock clock;
-    clock.step = (timing != 1 && bpm > 0.0 ? bpm / (60.0 * beats) : value("freeHz")) / sampleRate;
-    clock.oneShot = value("oneShot") > 0.5f;
-    clock.restart = restart.exchange(false, std::memory_order_relaxed);
-    if (timing == 0 && position && position->getIsPlaying())
-        if (const auto ppq = position->getPpqPosition(); ppq && std::isfinite(*ppq))
-        {
-            clock.hostPhase = *ppq / beats;
-            const auto barStart = position->getPpqPositionOfLastBarStart();
-            if (cycle >= 4 && barStart && std::isfinite(*barStart))
-                clock.hostPhase = (double(position->getBarCount().orFallback(int64_t(std::floor(*barStart / bar))))
-                                    + (*ppq - *barStart) / bar) / barsPerCycle;
-        }
+    if (!bypassed && transferring)
+        captureTrack(audio, position, hostFrame);
+    delayInput(audio);
+    hostPlayback.store(linked);
 
-    int cursor = 0;
-    const int length = audio.getNumSamples();
-    const auto render = [&](int end)
-    {
-        if (end == cursor)
-            return;
-        std::array<float*, 2> channels {};
-        for (int ch = 0; ch < audio.getNumChannels(); ++ch)
-            channels[size_t(ch)] = audio.getWritePointer(ch, cursor);
-        pitchEngine.process(channels.data(), end - cursor, settings, clock);
-        cursor = end;
-        clock.restart = false;
-    };
-    if (timing == 2)
-        for (const auto message : midi)
-            if (message.numBytes == 3 && (message.data[0] & 0xf0) == 0x90 && message.data[2] != 0)
-            {
-                const int event = std::clamp(message.samplePosition, cursor, length);
-                render(event);
-                clock.restart = true;
-            }
-    const bool restartsNextBlock = cursor == length && clock.restart;
-    render(length);
-    if (restartsNextBlock)
-        restart.store(true, std::memory_order_relaxed);
-    midi.clear();
-    displayPhase.store(float(pitchEngine.phase()), std::memory_order_relaxed);
-    displayPitch.store(pitchEngine.pitch(), std::memory_order_relaxed);
-    if (!bypassed)
-        preview(audio);
-}
-
-void PitchlineProcessor::preview(juce::AudioBuffer<float>& audio)
-{
-    auto nextSeek = pendingSeek.exchange(-1.0, std::memory_order_relaxed);
-    {
-        const juce::SpinLock::ScopedTryLockType lock(clipLock);
-        if (lock.isLocked() && audioClip != publishedClip)
-        {
-            if (nextSeek < 0.0 && (!audioClip || !publishedClip || audioClip->recording != publishedClip->recording))
-                nextSeek = 0.0;
-            else if (nextSeek < 0.0 && audioClip->retimed != publishedClip->retimed)
-                nextSeek = playhead.load();
-            audioClip = publishedClip;
-        }
-    }
-    if (nextSeek >= 0.0)
-        playhead.store(nextSeek);
-    if (!audioClip || !playing.load(std::memory_order_relaxed))
+    if (bypassed)
     {
         wasPlaying = false;
         return;
     }
-
-    const auto total = audioClip->recording->duration();
-    if (!wasPlaying || nextSeek >= 0.0)
-        clipVoice.start(std::clamp(playhead.load(), 0.0, total));
-    wasPlaying = true;
-    const auto tuning = correction();
-    std::array<std::array<float, previewBlock>, 2> scratch {};
-    std::array<float*, 2> data {scratch[0].data(), scratch[1].data()};
-    for (int cursor = 0; cursor < audio.getNumSamples();)
-    {
-        const int count = std::min(audio.getNumSamples() - cursor, previewBlock);
-        clipVoice.render(*audioClip, tuning, data.data(), count);
-        for (int ch = 0; ch < audio.getNumChannels(); ++ch)
-            audio.addFrom(ch, cursor, data[size_t(ch)], count, 0.8f);
-        cursor += count;
-    }
-    playhead.store(std::min(total, clipVoice.audiblePosition()));
-    if (clipVoice.audiblePosition() >= total)
+    if (linked)
     {
         wasPlaying = false;
+        pendingSeek.exchange(-1.0);
         playing.store(false);
+        const auto local = *hostFrame - std::llround(audioClip->placement->start * rate);
+        renderTrack(audio, local, correction());
+    }
+    else if (audioClip && playing.load())
+    {
+        if (clipChanged)
+            wasPlaying = false;
+        preview(audio, correction());
+    }
+    else
+        wasPlaying = false;
+}
+
+void PitchlineProcessor::delayInput(juce::AudioBuffer<float>& audio)
+{
+    for (int ch = getTotalNumInputChannels(); ch < audio.getNumChannels(); ++ch)
+        audio.clear(ch, 0, audio.getNumSamples());
+    if (dryDelay[0].empty())
+        return;
+
+    auto* const* channels = audio.getArrayOfWritePointers();
+    for (int i = 0; i < audio.getNumSamples(); ++i)
+    {
+        for (int ch = 0; ch < audio.getNumChannels(); ++ch)
+            std::swap(channels[ch][i], dryDelay[size_t(ch)][delayIndex]);
+        if (++delayIndex == dryDelay[0].size())
+            delayIndex = 0;
     }
 }
+
+bool PitchlineProcessor::syncClip()
+{
+    const juce::SpinLock::ScopedTryLockType lock(clipLock);
+    if (!lock.isLocked() || audioClip == publishedClip)
+        return false;
+
+    const bool changed = !audioClip || !publishedClip || audioClip->recording != publishedClip->recording
+                         || audioClip->retimed != publishedClip->retimed;
+    audioClip = publishedClip;
+    return changed;
+}
+
+void PitchlineProcessor::renderTrack(juce::AudioBuffer<float>& audio, int64_t localStart, const pitchline::Correction& tuning)
+{
+    const auto rate = sampleRate.load();
+    const auto duration = audioClip->recording->duration();
+    const auto length = std::llround(duration * rate);
+    const auto latency = clipVoice.latency();
+    const int first = int(std::clamp<int64_t>(-localStart, 0, audio.getNumSamples()));
+    const int end = int(std::clamp<int64_t>(length + latency - localStart, first, audio.getNumSamples()));
+    if (first < end)
+    {
+        const auto local = localStart + first;
+        if (!trackVoiceStart && local < length)
+        {
+            trackVoiceStart = local;
+            clipVoice.start(double(local) / rate);
+        }
+        if (trackVoiceStart)
+        {
+            std::array<std::array<float, previewBlock>, 2> scratch {};
+            float* data[] {scratch[0].data(), scratch[1].data()};
+            for (int cursor = first; cursor < end;)
+            {
+                const int count = std::min(end - cursor, previewBlock);
+                clipVoice.render(*audioClip, tuning, data, count);
+                const int skip = int(std::clamp<int64_t>(*trackVoiceStart + latency - localStart - cursor, 0, count));
+                if (skip < count)
+                    for (int ch = 0; ch < audio.getNumChannels(); ++ch)
+                        audio.copyFrom(ch, cursor + skip, data[ch] + skip, count - skip);
+                cursor += count;
+            }
+        }
+    }
+    playhead.store(std::clamp(double(localStart + audio.getNumSamples() - latency) / rate, 0.0, duration));
+}
+
+void PitchlineProcessor::preview(juce::AudioBuffer<float>& audio, const pitchline::Correction& tuning)
+{
+    const auto seekTo = pendingSeek.exchange(-1.0);
+    const auto total = audioClip->recording->duration();
+    const bool loop = value("loopClip") > 0.5f;
+    if (!wasPlaying || seekTo >= 0.0 || loop != previewLoop)
+    {
+        auto start = std::clamp(seekTo >= 0.0 ? seekTo : playhead.load(), 0.0, total);
+        clipVoice.start(start >= total ? 0.0 : start);
+    }
+    previewLoop = loop;
+    wasPlaying = true;
+
+    const auto end = audio.getNumSamples();
+    audio.clear();
+    for (int cursor = 0; cursor < end;)
+    {
+        const int count = std::min(end - cursor, previewBlock);
+        std::array<float*, 2> channels {};
+        for (int ch = 0; ch < audio.getNumChannels(); ++ch)
+            channels[size_t(ch)] = audio.getWritePointer(ch, cursor);
+        clipVoice.render(*audioClip, tuning, channels.data(), count, loop);
+        cursor += count;
+        const auto audible = clipVoice.audiblePosition();
+        playhead.store(loop ? std::fmod(audible, total) : std::min(total, audible));
+        if (!loop && audible >= total)
+        {
+            wasPlaying = false;
+            playing.store(false);
+            break;
+        }
+    }
+}
+
+void PitchlineProcessor::toggleTransfer()
+{
+    if (!canTransfer())
+        return;
+    const std::lock_guard edit(editLock);
+    if (transfer.load() != TransferState::idle)
+    {
+        const juce::SpinLock::ScopedLockType lock(transferLock);
+        transfer.store(TransferState::ready);
+        return;
+    }
+    if (busy.load())
+        return;
+
+    TrackTransfer next;
+    next.rate = sampleRate.load();
+    next.channels = getTotalNumInputChannels();
+    if (next.rate < 8000.0 || next.rate > 384000.0 || next.channels < 1 || next.channels > 2)
+    {
+        setStatus("The track has no supported audio input. Import an audio file to begin.");
+        return;
+    }
+    const auto capacity = std::min(maxClipSamples, int(next.rate * maxClipSeconds));
+    try
+    {
+        for (int ch = 0; ch < next.channels; ++ch)
+            next.audio[size_t(ch)].resize(size_t(capacity));
+    }
+    catch (const std::bad_alloc&)
+    {
+        setStatus("Could not allocate track transfer audio. Import an audio file to begin.");
+        return;
+    }
+
+    playing.store(false);
+    busy.store(true);
+    {
+        const juce::SpinLock::ScopedLockType lock(transferLock);
+        captured = std::move(next);
+        transfer.store(TransferState::armed);
+    }
+    setStatus("Play the track in your DAW from the start of the clip.");
+    startTimerHz(30);
+}
+
+void PitchlineProcessor::captureTrack(const juce::AudioBuffer<float>& audio,
+                                      const juce::Optional<juce::AudioPlayHead::PositionInfo>& position,
+                                      std::optional<int64_t> hostFrame)
+{
+    const juce::SpinLock::ScopedTryLockType lock(transferLock);
+    if (!lock.isLocked())
+        return;
+
+    const auto current = transfer.load();
+    if (current == TransferState::idle || current == TransferState::ready)
+        return;
+    if (!hostFrame || position->getIsRecording()
+        || std::abs(captured.rate - sampleRate.load()) > 1.0e-6 || captured.channels != getTotalNumInputChannels()
+        || (current == TransferState::recording && *hostFrame != captured.firstFrame + captured.frames))
+    {
+        if (current == TransferState::recording || (position && position->getIsPlaying()))
+            transfer.store(TransferState::ready);
+        return;
+    }
+    if (audio.getNumSamples() == 0)
+        return;
+    if (current == TransferState::armed)
+    {
+        captured.firstFrame = *hostFrame;
+        captured.placement.start = double(*hostFrame) / captured.rate;
+        const auto tempo = position->getBpm().orFallback(0.0);
+        if (std::isfinite(tempo) && tempo >= 1.0)
+        {
+            captured.placement.bpm = tempo;
+            const auto beat = position->getPpqPosition().orFallback(captured.placement.start * tempo / 60.0);
+            captured.placement.ppq = std::isfinite(beat) ? beat : 0.0;
+        }
+        transfer.store(TransferState::recording);
+    }
+    const auto remaining = int(captured.audio[0].size()) - captured.frames;
+    const auto count = std::min(remaining, audio.getNumSamples());
+    for (int ch = 0; ch < captured.channels; ++ch)
+        std::copy_n(audio.getReadPointer(ch), count, captured.audio[size_t(ch)].data() + captured.frames);
+    captured.frames += count;
+    if (count == remaining)
+        transfer.store(TransferState::ready);
+}
+
+void PitchlineProcessor::timerCallback()
+{
+    const auto current = transfer.load();
+    if (current != TransferState::ready)
+    {
+        if (current == TransferState::idle)
+            stopTimer();
+        return;
+    }
+
+    const std::lock_guard edit(editLock);
+    TrackTransfer next;
+    {
+        const juce::SpinLock::ScopedLockType lock(transferLock);
+        if (transfer.load() != TransferState::ready)
+            return;
+        next = std::move(captured);
+        transfer.store(TransferState::idle);
+    }
+    stopTimer();
+    if (next.frames == 0)
+    {
+        busy.store(false);
+        setStatus("No track audio transferred. Try again or import an audio file.");
+        return;
+    }
+
+    const auto job = ++revision;
+    setStatus(juce::String::fromUTF8("Analyzing transferred audio…"));
+    jobs.addJob([this, next = std::move(next), job]() mutable
+    {
+        auto recording = std::make_shared<pitchline::Recording>();
+        recording->audio = std::move(next.audio);
+        recording->channels = next.channels;
+        recording->rate = next.rate;
+        recording->name = "Track transfer";
+        for (int ch = 0; ch < next.channels; ++ch)
+        {
+            auto& samples = recording->audio[size_t(ch)];
+            samples.resize(size_t(next.frames));
+            for (auto& sample : samples)
+                if (!std::isfinite(sample))
+                    sample = 0.0f;
+            samples.shrink_to_fit();
+        }
+
+        const auto file = transferDirectory.getChildFile("Track transfer " + juce::Uuid().toString() + ".wav");
+        const bool saved = transferDirectory.createDirectory().wasOk() && writeTransfer(file, *recording);
+        if (saved)
+        {
+            recording->path = file.getFullPathName().toStdString();
+            pitchline::analyze(*recording);
+        }
+
+        const std::lock_guard completion(editLock);
+        if (job != revision.load())
+        {
+            if (saved)
+                file.deleteFile();
+            return;
+        }
+        if (saved)
+        {
+            replaceClip(std::make_shared<pitchline::Clip>(pitchline::Clip {recording, recording->notes, {}, next.placement}));
+            pendingState = {};
+            seek(0.0);
+            setStatus("Track audio transferred. Play the DAW to hear edits in place.");
+            triggerAsyncUpdate();
+        }
+        else
+            setStatus("Could not save the track transfer. Import an audio file to begin.");
+        busy.store(false);
+    });
+}
+
 
 void PitchlineProcessor::seek(double position)
 {
@@ -386,6 +650,8 @@ void PitchlineProcessor::seek(double position)
 
 void PitchlineProcessor::togglePlayback()
 {
+    if (hostPlayback.load() || transfer.load() != TransferState::idle)
+        return;
     if (const auto clip = getClip())
     {
         if (playhead.load() >= clip->recording->duration() - 0.001)
@@ -433,7 +699,22 @@ void PitchlineProcessor::replaceClip(std::shared_ptr<const pitchline::Clip> clip
     publishedClip = std::move(clip);
 }
 
-void PitchlineProcessor::importClip(const juce::File& file) { loadClip(file, {}); }
+void PitchlineProcessor::importClip(const juce::File& file)
+{
+    // A session whose clip went missing keeps its edits. Re-importing a file
+    // with the same name re-links them; restoreNotes rejects edits that don't fit.
+    juce::ValueTree edits;
+    {
+        const std::lock_guard lock(editLock);
+        if (transfer.load() != TransferState::idle)
+            return;
+        const auto saved = pendingState["path"].toString();
+        if (pendingState.isValid() && !busy.load() && getClip() == nullptr && juce::File::isAbsolutePath(saved)
+            && juce::File(saved).getFileName() == file.getFileName())
+            edits = pendingState.createCopy();
+    }
+    loadClip(file, std::move(edits));
+}
 
 void PitchlineProcessor::loadClip(juce::File file, juce::ValueTree edits)
 {
@@ -450,6 +731,8 @@ void PitchlineProcessor::loadClip(juce::File file, juce::ValueTree edits)
         std::shared_ptr<pitchline::Clip> clip;
         if (recording)
         {
+            if (edits.hasProperty("name"))
+                recording->name = edits["name"].toString().toStdString();
             clip = std::make_shared<pitchline::Clip>();
             clip->recording = recording;
             clip->notes = recording->notes;
@@ -463,7 +746,8 @@ void PitchlineProcessor::loadClip(juce::File file, juce::ValueTree edits)
         {
             replaceClip(clip);
             seek(0.0);
-            if (!edits.isValid())
+            // Session recall needs no notification, but a new or re-linked file changes the saved state.
+            if (!edits.isValid() || edits["path"].toString() != file.getFullPathName())
                 triggerAsyncUpdate();
             setStatus({});
         }
@@ -482,10 +766,14 @@ void PitchlineProcessor::editClip(pitchline::Clip clip, bool timingChanged)
     const std::lock_guard lock(editLock);
     if (busy.load())
         return;
+    const auto current = getClip();
+    if (!current || current->recording != clip.recording)
+        return;
     if (!timingChanged)
     {
         replaceClip(std::make_shared<pitchline::Clip>(std::move(clip)));
         pendingState = {};
+        setStatus({}); // Drop stale export or error messages so the editing hint returns.
         triggerAsyncUpdate();
         return;
     }
@@ -539,7 +827,7 @@ void PitchlineProcessor::exportClip(const juce::File& file)
 void PitchlineProcessor::getStateInformation(juce::MemoryBlock& destination)
 {
     auto tree = state.copyState();
-    tree.setProperty("clipView", clipView.load(), nullptr);
+    tree.removeProperty("clipView", nullptr);
     const std::lock_guard lock(editLock);
     if (pendingState.isValid())
         tree.appendChild(pendingState.createCopy(), nullptr);
@@ -555,13 +843,18 @@ void PitchlineProcessor::setStateInformation(const void* data, int size)
     if (!xml || !xml->hasTagName(state.state.getType()))
         return;
     auto tree = juce::ValueTree::fromXml(*xml);
-    clipView.store(bool(tree.getProperty("clipView", false)));
     auto clip = tree.getChildWithName(clipTag);
     tree.removeChild(clip, nullptr);
     state.replaceState(tree);
     {
         const std::lock_guard lock(editLock);
         ++revision;
+        TrackTransfer discarded;
+        {
+            const juce::SpinLock::ScopedLockType transferStateLock(transferLock);
+            discarded = std::move(captured);
+            transfer.store(TransferState::idle);
+        }
         replaceClip({});
         pendingState = {};
         busy.store(false);

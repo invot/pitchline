@@ -44,7 +44,9 @@ void checkClipAudio()
 {
     auto recording = std::make_shared<pitchline::Recording>();
     recording->audio[0] = fixture::chords();
-    pitchline::Clip clip {recording, {}, {}};
+    auto muted = std::make_shared<pitchline::Samples>();
+    (*muted)[0].resize(recording->audio[0].size());
+    pitchline::Clip clip {recording, {{0.0, 1.0, 0.0, 1.0, 60.0f, 60, true}}, muted, {}};
     pitchline::ClipVoice voice;
     voice.prepare(fixture::rate, 1);
     pitchline::Correction correction;
@@ -114,7 +116,7 @@ int main()
     check(recording->notes.size() == 6, "detector finds all six voiced notes in a phrase");
     check(std::abs(recording->detectedPitch(0.30) - 62.32f) < 0.52f, "detected pitch follows the original vocal-like signal");
     check(!std::isfinite(recording->detectedPitch(0.65)), "silent gaps stay unvoiced");
-    pitchline::Clip clip {recording, recording->notes, {}};
+    pitchline::Clip clip {recording, recording->notes, {}, {}};
     if (clip.notes.size() < 2)
         return 1;
     pitchline::Correction correction;
@@ -131,6 +133,14 @@ int main()
     correction.polyphonic = true;
     correction.transpose = 5.0f;
     check(pitchline::pitchCorrection(clip, middle, correction) == 5.0f, "polyphonic mode uses whole-clip transposition");
+    auto quantized = clip;
+    quantized.notes = {{0.22, 0.28, 0.22, 0.28, 60.0f}, {0.30, 0.35, 0.30, 0.35, 63.0f},
+                       {0.58, 0.65, 0.58, 0.65, 65.0f}};
+    check(pitchline::quantizeTiming(quantized, {0.125, 0.0}) && pitchline::validNotes(quantized)
+          && std::abs(quantized.notes[0].start - 0.22) < 1.0e-7
+          && std::abs(quantized.notes[2].start - 0.625) < 1.0e-7
+          && std::abs(quantized.notes[2].end - 0.695) < 1.0e-7,
+          "timing quantization preserves note lengths and avoids overlaps");
     check(pitchline::splitNote(clip, middle) && pitchline::validNotes(clip) && clip.notes.size() == 7,
           "a split preserves ordered source and timeline spans");
     const auto second = clip.notes[1];

@@ -10,7 +10,7 @@ const juce::Colour background {0xff101012};
 const juce::Colour header {0xff17171a};
 const juce::Colour panel {0xff1b1b1e};
 const juce::Colour surface {0xff252529};
-const juce::Colour grid {0xff303136};
+const juce::Colour gridLine {0xff303136};
 const juce::Colour border {0xff3b3c42};
 const juce::Colour subtle {0xff989aa5};
 const juce::Colour ink {0xfff0f0f3};
@@ -43,7 +43,21 @@ juce::String noteName(int midi)
     return juce::MidiMessage::getMidiNoteName(midi, true, true, 4);
 }
 
-const juce::StringArray shapeNames {"Flat", "Lift", "Glide", "Octave step", "Vibrato"};
+// A note's corrected pitch including the clip transposition.
+float soundingPitch(const pitchline::Note& note, const pitchline::Correction& correction)
+{
+    return float(pitchline::targetNote(note, correction)) + correction.transpose;
+}
+
+// Nearest note name, with the cent offset when the pitch falls between notes.
+juce::String pitchName(float midi)
+{
+    const int nearest = int(std::lround(midi));
+    const int cents = int(std::lround((midi - float(nearest)) * 100.0f));
+    return noteName(nearest) + (cents == 0 ? juce::String() : (cents > 0 ? " +" : " ") + juce::String(cents) + " ct");
+}
+
+constexpr const char* audioExtensions = "wav;aif;aiff;flac;ogg";
 }
 
 class PitchlineEditor::Theme final : public juce::LookAndFeel_V4
@@ -116,139 +130,6 @@ public:
     }
 };
 
-class PitchlineEditor::ShapePlot final : public juce::Component
-{
-public:
-    explicit ShapePlot(PitchlineProcessor& owner) : processor(owner)
-    {
-        setTitle("Pitch curve");
-        setDescription("Draw a pitch curve. Hold Shift for fine adjustment. Double-click to reset.");
-        setMouseCursor(juce::MouseCursor::CrosshairCursor);
-    }
-
-    ~ShapePlot() override { closeGesture(); }
-
-    void paint(juce::Graphics& g) override
-    {
-        roundedPanel(g, getLocalBounds().toFloat());
-        caption(g, "PITCH CURVE", {19, 9, 130, 24});
-        caption(g, juce::String::fromUTF8("Drag to draw  ·  Shift for fine edits  ·  Double-click to clear"),
-                {getWidth() - 435, 9, 414, 24}, juce::Justification::centredRight);
-        const auto plot = area();
-        const float middle = plot.getCentreY();
-        constexpr int ranges[] {3, 12, 24};
-        const int semitones = ranges[int(processor.value("range"))];
-        g.setFont(font(11.0f));
-        for (int j = 0; j <= 4; ++j)
-        {
-            const float y = plot.getY() + plot.getHeight() * float(j) / 4.0f;
-            g.setColour(j == 2 ? border : grid);
-            g.drawHorizontalLine(int(y), plot.getX(), plot.getRight());
-            const float amount = float(semitones) * (1.0f - float(j) * 0.5f);
-            g.setColour(subtle);
-            g.drawText((amount > 0.0f ? "+" : "") + juce::String(amount) + " st", 5, int(y) - 8, 49, 16,
-                       juce::Justification::centredRight);
-        }
-        for (int i = 0; i < pitchline::pointCount; ++i)
-        {
-            const float x = plot.getX() + plot.getWidth() * float(i) / float(pitchline::pointCount - 1);
-            g.setColour(i % 4 == 0 ? border : grid.withAlpha(0.6f));
-            g.drawVerticalLine(int(x), plot.getY(), plot.getBottom());
-        }
-
-        juce::Path line;
-        const auto settings = processor.curve();
-        std::array<juce::Point<float>, pitchline::pointCount> points;
-        for (size_t i = 0; i < points.size(); ++i)
-        {
-            points[i] = {plot.getX() + plot.getWidth() * float(i) / float(points.size() - 1),
-                         middle - settings[i] * plot.getHeight() * 0.5f};
-            if (i == 0)
-                line.startNewSubPath(points[i]);
-            else
-                line.lineTo(points[i]);
-        }
-        auto shade = line;
-        shade.lineTo(plot.getRight(), middle);
-        shade.lineTo(plot.getX(), middle);
-        shade.closeSubPath();
-        g.setGradientFill(juce::ColourGradient(silver.withAlpha(0.24f), 0.0f, plot.getY(),
-                                              silver.withAlpha(0.08f), 0.0f, plot.getBottom(), false));
-        g.fillPath(shade);
-        g.setColour(silver);
-        g.strokePath(line, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved));
-        for (const auto center : points)
-        {
-            const auto point = juce::Rectangle<float>(7.0f, 7.0f).withCentre(center);
-            g.setColour(panel);
-            g.fillEllipse(point);
-            g.setColour(silver);
-            g.drawEllipse(point, 1.4f);
-        }
-        const float phaseX = plot.getX() + plot.getWidth() * processor.displayPhase.load();
-        g.setColour(white.withAlpha(0.68f));
-        g.drawLine(phaseX, plot.getY(), phaseX, plot.getBottom(), 1.0f);
-        g.setColour(subtle);
-        g.drawText("0", int(plot.getX()), getHeight() - 26, 30, 18, juce::Justification::centredLeft);
-        g.drawText("1 cycle", int(plot.getRight()) - 60, getHeight() - 26, 60, 18, juce::Justification::centredRight);
-        caption(g, "CYCLE POSITION", {getWidth() / 2 - 65, getHeight() - 26, 130, 18}, juce::Justification::centred);
-    }
-
-    void mouseDown(const juce::MouseEvent& event) override
-    {
-        for (int i = 0; i < pitchline::pointCount; ++i)
-            processor.state.getParameter(PitchlineProcessor::pointID(i))->beginChangeGesture();
-        active = true;
-        last = -1;
-        if (event.getNumberOfClicks() == 1)
-            mouseDrag(event);
-    }
-
-    void mouseDrag(const juce::MouseEvent& event) override
-    {
-        if (!active)
-            return;
-        constexpr int intervals = pitchline::pointCount - 1;
-        const auto plot = area();
-        const auto x = std::clamp((event.position.x - plot.getX()) / plot.getWidth(), 0.0f, 1.0f);
-        const int index = int(std::lround(x * intervals));
-        float value = std::clamp((plot.getCentreY() - event.position.y) / (plot.getHeight() * 0.5f), -1.0f, 1.0f);
-        const auto set = [&](int point, float next)
-        {
-            auto* param = processor.state.getParameter(PitchlineProcessor::pointID(point));
-            param->setValueNotifyingHost(param->convertTo0to1(next));
-        };
-        if (event.mods.isShiftDown())
-            value = std::lerp(last >= 0 ? lastValue : processor.curve()[size_t(index)], value, 0.18f);
-        if (last >= 0 && last != index)
-            for (int i = std::min(last, index); i <= std::max(last, index); ++i)
-                set(i, std::lerp(lastValue, value, float(i - last) / float(index - last)));
-        else
-            set(index, value);
-        last = index;
-        lastValue = value;
-        repaint();
-    }
-
-    void mouseUp(const juce::MouseEvent&) override { closeGesture(); }
-    void mouseDoubleClick(const juce::MouseEvent&) override { closeGesture(); processor.setPattern(0); repaint(); }
-
-private:
-    juce::Rectangle<float> area() const { return getLocalBounds().toFloat().withTrimmedLeft(64).withTrimmedRight(25)
-        .withTrimmedTop(42).withTrimmedBottom(37); }
-    void closeGesture()
-    {
-        if (active)
-            for (int i = 0; i < pitchline::pointCount; ++i)
-                processor.state.getParameter(PitchlineProcessor::pointID(i))->endChangeGesture();
-        active = false;
-    }
-    PitchlineProcessor& processor;
-    bool active = false;
-    int last = -1;
-    float lastValue = 0.0f;
-};
-
 class PitchlineEditor::ClipPlot final : public juce::Component, private juce::ScrollBar::Listener
 {
 public:
@@ -266,6 +147,12 @@ public:
 
     void setDocument(std::shared_ptr<const pitchline::Clip> next)
     {
+        if (awaitingRender && (next != document || !processor.busy.load()))
+        {
+            awaitingRender = false;
+            draft.reset();
+            repaint();
+        }
         if (next == document)
             return;
         if (!document || !next || document->recording != next->recording)
@@ -289,6 +176,19 @@ public:
         start = std::clamp(anchor - visibleDuration() * 0.5, 0.0, std::max(0.0, duration() - visibleDuration()));
         updateScroll();
         repaint();
+    }
+
+    // Page the view when playback runs past its right edge.
+    void followPlayhead(double time, bool playing)
+    {
+        const double end = start + visibleDuration();
+        if (playing && document && !draft && lastPlayhead >= start && lastPlayhead <= end
+            && (time < start || time > end))
+        {
+            start = std::clamp(time, 0.0, std::max(0.0, duration() - visibleDuration()));
+            updateScroll();
+        }
+        lastPlayhead = time;
     }
 
     const pitchline::Note* selectedNote() const
@@ -322,9 +222,13 @@ public:
         caption(g, poly ? "CLIP WAVEFORM" : "PITCH TRACE", {19, 8, 130, 23});
         if (!clip)
         {
+            const auto status = processor.status();
             g.setColour(subtle);
             g.setFont(font(16.0f));
-            g.drawText("Import an audio clip to begin", getLocalBounds(), juce::Justification::centred);
+            const auto prompt = processor.canTransfer() ? "Transfer the track audio, import a file, or drop a clip here."
+                                                       : "Import an audio file or drop it here.";
+            g.drawFittedText(status.isNotEmpty() ? status : juce::String(prompt),
+                             getLocalBounds().reduced(40, 0), juce::Justification::centred, 2);
             return;
         }
 
@@ -344,7 +248,7 @@ public:
             for (int midi = bounds.first; midi <= bounds.second; ++midi)
             {
                 const bool octave = midi % 12 == 0;
-                g.setColour(octave ? border : grid.withAlpha(0.55f));
+                g.setColour(octave ? border : gridLine.withAlpha(0.55f));
                 g.drawHorizontalLine(int(y(float(midi))), r.getX(), r.getRight());
                 if (midi >= 0 && midi <= 127 && (octave || (bounds.second - bounds.first < 26 && midi % 3 == 0)))
                 {
@@ -355,11 +259,19 @@ public:
         }
 
         const double spacing = gridTime(visibleDuration());
+        const auto timing = processor.timingGrid(*clip);
+        if (!poly && timing.step > 0.0 && timing.step * r.getWidth() / visibleDuration() >= 7.0)
+        {
+            g.setColour(silver.withAlpha(0.22f));
+            for (double t = timing.origin + std::ceil((start - timing.origin) / timing.step) * timing.step;
+                 t <= start + visibleDuration(); t += timing.step)
+                g.drawVerticalLine(int(x(t)), r.getY(), wave.getBottom());
+        }
         g.setFont(font(10.0f));
         for (double t = std::ceil(start / spacing) * spacing; t <= start + visibleDuration() + 0.0001; t += spacing)
         {
             const float tick = x(t);
-            g.setColour(grid);
+            g.setColour(gridLine);
             g.drawVerticalLine(int(tick), r.getY(), wave.getBottom());
             g.setColour(subtle);
             g.drawText(juce::String(t, t < 10.0 ? 2 : 1) + " s", int(tick), int(wave.getBottom()) + 2, 53, 15,
@@ -371,14 +283,26 @@ public:
             g.reduceClipRegion(wave.getSmallestIntegerContainer());
             g.setColour(silver.withAlpha(poly ? 0.68f : 0.34f));
             const auto& bins = clip->recording->waveform;
+            const float amplitude = wave.getHeight() * 0.47f;
+            const auto bin = [&](float px)
+            {
+                const double time = std::clamp(xTime(px), 0.0, duration());
+                const double source = poly ? time : clip->sourceTime(time);
+                return std::min(bins.size() - 1, size_t(source / duration() * double(bins.size())));
+            };
             for (int px = int(wave.getX()); !bins.empty() && px < int(wave.getRight()); ++px)
             {
-                const double time = std::clamp(xTime(float(px)), 0.0, duration());
-                const double source = clip->sourceTime(time);
-                const auto index = std::min(bins.size() - 1, size_t(source / duration() * double(bins.size())));
-                const float amplitude = wave.getHeight() * 0.47f;
-                g.drawVerticalLine(px, wave.getCentreY() - bins[index][1] * amplitude,
-                                   wave.getCentreY() - bins[index][0] * amplitude);
+                // Cover every bin under the pixel so the overview doesn't alias at wide views.
+                auto first = bin(float(px)), last = bin(float(px + 1));
+                if (first > last)
+                    std::swap(first, last);
+                float low = bins[first][0], high = bins[first][1];
+                for (auto i = first + 1; i < last; ++i)
+                {
+                    low = std::min(low, bins[i][0]);
+                    high = std::max(high, bins[i][1]);
+                }
+                g.drawVerticalLine(px, wave.getCentreY() - high * amplitude, wave.getCentreY() - low * amplitude);
             }
         }
 
@@ -392,7 +316,8 @@ public:
                 if (note.end < start || note.start > start + visibleDuration())
                     continue;
                 const bool active = int(i) == selected;
-                const float target = float(pitchline::targetNote(note, correction));
+                // Draw the note where it sounds, so it lines up with the corrected trace.
+                const float target = soundingPitch(note, correction);
                 juce::Rectangle<float> box(x(note.start), y(target) - 7.0f, std::max(2.0f, x(note.end) - x(note.start)), 14.0f);
                 g.setColour((active ? silver : subtle).withAlpha(note.muted ? 0.08f : active ? 0.35f : 0.19f));
                 g.fillRoundedRectangle(box, 4.0f);
@@ -400,8 +325,10 @@ public:
                 g.drawRoundedRectangle(box.reduced(0.5f), 4.0f, 1.0f);
                 if (box.getWidth() >= 32.0f)
                 {
-                    g.setFont(font(9.0f, true));
-                    g.drawText(noteName(int(target)), box.toNearestInt().withTrimmedLeft(6), juce::Justification::centredLeft);
+                    g.setFont(font(9.5f, true));
+                    g.setColour((active ? white : ink).withAlpha(note.muted ? 0.35f : 0.9f));
+                    g.drawText(note.muted ? noteName(int(std::lround(target))) + " (muted)" : noteName(int(std::lround(target))),
+                               box.toNearestInt().withTrimmedLeft(6), juce::Justification::centredLeft);
                 }
             }
             drawTraces(g, *clip, correction, bounds);
@@ -428,7 +355,7 @@ public:
         {
             cachedBounds = pitchBounds(*document);
             const auto* note = document->noteAt(time);
-            if (note != nullptr && std::abs(event.position.y - pitchY(float(pitchline::targetNote(*note, correction)), cachedBounds)) < 13.0f)
+            if (note != nullptr && std::abs(event.position.y - pitchY(soundingPitch(*note, correction), cachedBounds)) < 13.0f)
             {
                 selected = int(note - document->notes.data());
                 const float distanceStart = std::abs(timeX(note->start) - event.position.x);
@@ -436,6 +363,7 @@ public:
                 const float edge = std::min(7.0f, (timeX(note->end) - timeX(note->start)) * 0.22f);
                 drag = distanceStart < edge ? Drag::left : distanceEnd < edge ? Drag::right : Drag::body;
                 startingTarget = pitchline::targetNote(*note, correction);
+                startingNoteTarget = note->target;
             }
         }
         repaint();
@@ -457,8 +385,9 @@ public:
         {
             const auto semitones = double(-delta.y) * (cachedBounds.second - cachedBounds.first) / pitchArea().getHeight();
             const int pitch = std::clamp(startingTarget + int(std::lround(semitones)), 0, 127);
-            if (pitch != startingTarget)
-                note.target = pitch;
+            // Keep the displayed box under the pointer, and restore the original
+            // automatic target if the drag comes back to where it started.
+            note.target = pitch != startingTarget ? pitch : startingNoteTarget;
         }
         else
         {
@@ -467,10 +396,12 @@ public:
             const double original = note.sourceEnd - note.sourceStart;
             const double maximum = original * 4.0;
             const double minimum = std::min(note.end - note.start, std::max(pitchline::minimumNoteLength, original * 0.25));
-            const double first = drag == Drag::left ? std::clamp(note.start + offset, std::max(earliest, note.end - maximum), note.end - minimum)
-                                : drag == Drag::time ? note.start + offset : note.start;
-            const double last = drag == Drag::right ? std::clamp(note.end + offset, note.start + minimum, std::min(latest, note.start + maximum))
-                               : drag == Drag::time ? note.end + offset : note.end;
+            const auto grid = processor.timingGrid(*document);
+            const double snappedStart = grid.snap(note.start + offset);
+            const double first = drag == Drag::left ? std::clamp(snappedStart, std::max(earliest, note.end - maximum), note.end - minimum)
+                              : drag == Drag::time ? snappedStart : note.start;
+            const double last = drag == Drag::right ? std::clamp(grid.snap(note.end + offset), note.start + minimum, std::min(latest, note.start + maximum))
+                             : drag == Drag::time ? note.end + (snappedStart - note.start) : note.end;
             pitchline::updateTiming(*draft, size_t(selected), first, last);
         }
         repaint();
@@ -478,15 +409,24 @@ public:
 
     void mouseUp(const juce::MouseEvent&) override
     {
+        bool rendering = false;
         if (draft && document && selected >= 0)
         {
             const auto& before = document->notes[size_t(selected)];
             const auto& after = draft->notes[size_t(selected)];
             const bool timing = std::abs(before.start - after.start) > 1.0e-7 || std::abs(before.end - after.end) > 1.0e-7;
-            if (timing || before.target != after.target)
-                processor.editClip(std::move(*draft), timing);
+            if (timing)
+            {
+                processor.editClip(*draft, true);
+                // Keep showing the edit while the worker renders it, instead of snapping back.
+                rendering = processor.busy.load();
+            }
+            else if (before.target != after.target)
+                processor.editClip(std::move(*draft), false);
         }
-        draft.reset();
+        if (!rendering)
+            draft.reset();
+        awaitingRender = rendering;
         drag = Drag::none;
     }
 
@@ -609,10 +549,11 @@ private:
     std::shared_ptr<const pitchline::Clip> document;
     std::optional<pitchline::Clip> draft;
     juce::ScrollBar scroll {false};
-    double start = 0.0, zoomSpan = 0.0;
-    int selected = -1, startingTarget = 0;
+    double start = 0.0, zoomSpan = 0.0, lastPlayhead = 0.0;
+    int selected = -1, startingTarget = 0, startingNoteTarget = -1;
     std::pair<int, int> cachedBounds {54, 72};
     Drag drag = Drag::none;
+    bool awaitingRender = false;
 };
 
 void PitchlineEditor::Knob::layout(juce::Rectangle<int> area)
@@ -633,72 +574,61 @@ void PitchlineEditor::Choice::enable(bool enabled) { label.setEnabled(enabled); 
 
 PitchlineEditor::PitchlineEditor(PitchlineProcessor& owner)
     : AudioProcessorEditor(owner), processor(owner), theme(std::make_unique<Theme>()),
-      shapePlot(std::make_unique<ShapePlot>(owner)), clipPlot(std::make_unique<ClipPlot>(owner))
+      clipPlot(std::make_unique<ClipPlot>(owner))
 {
     setLookAndFeel(theme.get());
     setWantsKeyboardFocus(true);
-    addAndMakeVisible(shapeTab);
-    addAndMakeVisible(clipTab);
-    shapeTab.onClick = [this] { showClip(false); };
-    clipTab.onClick = [this] { showClip(true); };
-    addAndMakeVisible(shapePane);
-    addAndMakeVisible(clipPane);
-    shapePane.addAndMakeVisible(*shapePlot);
-    clipPane.addAndMakeVisible(*clipPlot);
+    addAndMakeVisible(*clipPlot);
 
-    for (int i = 0; i < shapeNames.size(); ++i)
-    {
-        auto& button = shapes[size_t(i)];
-        button.setButtonText(shapeNames[i]);
-        button.onClick = [this, i] { processor.setPattern(i); shapePlot->repaint(); };
-        shapePane.addAndMakeVisible(button);
-    }
-    setupChoice(shapePane, clock, "timing", "CLOCK");
-    setupChoice(shapePane, cycle, "cycle", "CYCLE");
-    setupChoice(shapePane, span, "range", "RANGE");
-    setupChoice(shapePane, algorithm, "mode", "ALGORITHM");
-    setupKnob(shapePane, shapeKnobs[0], "pitch", "PITCH", "st", 0.0);
-    setupKnob(shapePane, shapeKnobs[1], "fine", "FINE", "ct", 0.0);
-    setupKnob(shapePane, shapeKnobs[2], "depth", "DEPTH", "%", 100.0);
-    setupKnob(shapePane, shapeKnobs[3], "smooth", "SMOOTH", "ms", 5.0);
-    setupKnob(shapePane, shapeKnobs[4], "mix", "MIX", "%", 100.0);
-    setupKnob(shapePane, shapeKnobs[5], "gain", "OUTPUT", "dB", 0.0);
-    setupKnob(shapePane, shapeKnobs[6], "freeHz", "FREE RATE", "Hz", 2.0);
-    setupKnob(shapePane, shapeKnobs[7], "formant", "FORMANT", "st", 0.0);
-    setupKnob(shapePane, shapeKnobs[8], "grain", "GRAIN SIZE", "ms", 30.0);
-    shapePane.addAndMakeVisible(oneShot);
-    shapePane.addAndMakeVisible(shapeFormants);
-    shapePane.addAndMakeVisible(restart);
-    oneShotLink = std::make_unique<ButtonLink>(processor.state, "oneShot", oneShot);
-    shapeFormantsLink = std::make_unique<ButtonLink>(processor.state, "shapeFormants", shapeFormants);
-    restart.onClick = [this] { processor.restart.store(true); };
-    oneShot.setTooltip("Play one cycle and hold the final pitch until restarted.");
-
-    setupChoice(clipPane, clipMode, "clipMode", "PROCESSING");
-    setupChoice(clipPane, key, "key", "KEY");
-    setupChoice(clipPane, scale, "scale", "SCALE");
-    setupChoice(clipPane, zoom, nullptr, "VIEW", {"Fit clip", "2 seconds", "5 seconds", "10 seconds", "30 seconds"});
+    setupChoice(clipMode, "clipMode", "PROCESSING");
+    setupChoice(key, "key", "KEY");
+    setupChoice(scale, "scale", "SCALE");
+    setupChoice(grid, "grid", "TIMING GRID");
+    setupChoice(zoom, nullptr, "VIEW", {"Fit clip", "2 seconds", "5 seconds", "10 seconds", "30 seconds"});
     zoom.box.setSelectedId(1);
     zoom.box.onChange = [this] { clipPlot->setZoom(zoom.box.getSelectedId()); };
-    setupKnob(clipPane, clipKnobs[0], "center", "CENTER", "%", 80.0);
-    setupKnob(clipPane, clipKnobs[1], "variance", "VARIANCE", "%", 75.0);
-    setupKnob(clipPane, clipKnobs[2], "edges", "EDGE ROUNDING", "ms", 28.0);
-    setupKnob(clipPane, clipKnobs[3], "clipShift", "TRANSPOSE", "st", 0.0);
-    clipKnobs[1].slider.setTooltip("0% flattens pitch within each note, 100% retains the original variation, higher values expand it.");
-    clipKnobs[2].slider.setTooltip("Fade the correction in and out at the start and end of each note.");
-    clipPane.addAndMakeVisible(clipFormants);
+    setupKnob(clipKnobs[0], "center", "CENTER", "%", 80.0);
+    setupKnob(clipKnobs[1], "variance", "VARIANCE", "%", 75.0);
+    setupKnob(clipKnobs[2], "edges", "EDGE ROUNDING", "ms", 28.0);
+    setupKnob(clipKnobs[3], "clipShift", "TRANSPOSE", "st", 0.0);
+    setupKnob(clipKnobs[4], "gridTempo", "GRID TEMPO", "BPM", 120.0);
+
+    clipKnobs[0].slider.setTooltip("How far detected notes move toward their scale target.");
+    clipKnobs[1].slider.setTooltip("0% flattens pitch within a note. 100% keeps the original variation.");
+    clipKnobs[2].slider.setTooltip("How gently pitch correction bends in and out at the ends of a note.");
+    clipKnobs[3].slider.setTooltip("Shift the entire clip up or down.");
+    clipKnobs[4].slider.setTooltip("Set the tempo for the timing grid when the source has no DAW tempo.");
+    clipMode.box.setTooltip("Auto-Tune edits vocal notes. Pitch Shift transposes the original recording.");
+    grid.box.setTooltip("Snap note moves and stretches to eighth- or sixteenth-note grid lines.");
+    zoom.box.setTooltip("Choose how much of the clip to show. Scroll horizontally to see more.");
+    transfer.setTooltip("Transfer a prerecorded clip as your DAW plays this track.");
+    import.setTooltip("Open a WAV, AIFF, FLAC or Ogg file, or drop the file onto the editor.");
+    play.setTooltip("Play or pause from the cursor (Space).");
+    loop.setTooltip("Repeat this clip using the same edits during audition.");
+    exportWave.setTooltip("Save the edited audio as a 24-bit WAV.");
+    snapNotes.setTooltip("Move note starts to the nearest grid line where there is room.");
+    split.setTooltip("Split the note at the cursor (S).");
+    muteNote.setTooltip("Silence or restore the selected note.");
+    resetPitch.setTooltip("Return the selected note to its automatic pitch target.");
+
+    for (auto* button : {&transfer, &import, &play, &exportWave, &snapNotes, &split, &muteNote, &resetPitch})
+        addAndMakeVisible(*button);
+    transfer.setVisible(processor.canTransfer());
+    addAndMakeVisible(loop);
+    addAndMakeVisible(clipFormants);
+    loopLink = std::make_unique<ButtonLink>(processor.state, "loopClip", loop);
     clipFormantsLink = std::make_unique<ButtonLink>(processor.state, "clipFormants", clipFormants);
-    for (auto* button : {&import, &play, &exportWave, &split, &muteNote, &resetPitch})
-        clipPane.addAndMakeVisible(*button);
+    transfer.onClick = [this] { processor.toggleTransfer(); timerCallback(); };
     import.onClick = [this] { chooseFile(false); };
     exportWave.onClick = [this] { chooseFile(true); };
     play.onClick = [this] { processor.togglePlayback(); };
+    snapNotes.onClick = [this] { processor.quantizeNotes(); };
     split.onClick = [this] { clipPlot->splitAtCursor(); };
     resetPitch.onClick = [this] { clipPlot->resetTarget(); };
     muteNote.onClick = [this] { clipPlot->muteSelection(); };
-    clipPane.addAndMakeVisible(fileName);
-    clipPane.addAndMakeVisible(statusText);
-    clipPane.addAndMakeVisible(noteStatus);
+    addAndMakeVisible(fileName);
+    addAndMakeVisible(statusText);
+    addAndMakeVisible(noteStatus);
     fileName.setColour(juce::Label::textColourId, ink);
     fileName.setFont(font(13.5f, true));
     statusText.setFont(font(11.0f));
@@ -707,25 +637,27 @@ PitchlineEditor::PitchlineEditor(PitchlineProcessor& owner)
     setResizable(true, true);
     setResizeLimits(1050, 650, 1700, 1150);
     setSize(1172, 724);
-    showClip(processor.clipView.load());
     timerCallback();
     startTimerHz(30);
 }
 
+
 PitchlineEditor::~PitchlineEditor()
 {
     stopTimer();
+    // Closing the window must not leave a clip preview playing in the host.
+    processor.playing.store(false);
     setLookAndFeel(nullptr);
 }
 
-void PitchlineEditor::setupKnob(juce::Component& parent, Knob& knob, const char* id, const char* title,
+void PitchlineEditor::setupKnob(Knob& knob, const char* id, const char* title,
                                const char* unit, double defaultValue)
 {
-    parent.addAndMakeVisible(knob.label);
+    addAndMakeVisible(knob.label);
     knob.label.setText(title, juce::dontSendNotification);
     knob.label.setJustificationType(juce::Justification::centred);
     knob.label.setFont(font(10.5f, true));
-    parent.addAndMakeVisible(knob.slider);
+    addAndMakeVisible(knob.slider);
     knob.slider.setName(title);
     knob.slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
     knob.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 82, 19);
@@ -734,13 +666,13 @@ void PitchlineEditor::setupKnob(juce::Component& parent, Knob& knob, const char*
     knob.slider.setDoubleClickReturnValue(true, defaultValue);
 }
 
-void PitchlineEditor::setupChoice(juce::Component& parent, Choice& control, const char* id, const char* title,
+void PitchlineEditor::setupChoice(Choice& control, const char* id, const char* title,
                                  const juce::StringArray& items)
 {
-    parent.addAndMakeVisible(control.label);
+    addAndMakeVisible(control.label);
     control.label.setText(title, juce::dontSendNotification);
     control.label.setFont(font(10.5f, true));
-    parent.addAndMakeVisible(control.box);
+    addAndMakeVisible(control.box);
     control.box.setName(title);
     if (id != nullptr)
     {
@@ -752,30 +684,20 @@ void PitchlineEditor::setupChoice(juce::Component& parent, Choice& control, cons
         control.box.addItemList(items, 1);
 }
 
-void PitchlineEditor::showClip(bool show)
-{
-    const bool before = processor.clipView.exchange(show);
-    if (before && !show)
-        processor.playing.store(false);
-    if (before != show)
-        processor.updateHostDisplay(juce::AudioProcessorListener::ChangeDetails{}.withNonParameterStateChanged(true));
-    shapePane.setVisible(!show);
-    clipPane.setVisible(show);
-    shapeTab.setToggleState(!show, juce::dontSendNotification);
-    clipTab.setToggleState(show, juce::dontSendNotification);
-    repaint();
-}
-
 void PitchlineEditor::chooseFile(bool save)
 {
     const auto clip = processor.getClip();
     if (save && !clip)
         return;
     auto location = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
-    if (save)
+    if (clip)
     {
+        // Start beside the current clip, which is usually where related audio lives.
         const auto source = juce::File(juce::String::fromUTF8(clip->recording->path.c_str()));
-        location = source.getSiblingFile(source.getFileNameWithoutExtension() + "-pitchline.wav");
+        if (save)
+            location = source.getSiblingFile(source.getFileNameWithoutExtension() + "-pitchline.wav");
+        else if (source.getParentDirectory().isDirectory())
+            location = source.getParentDirectory();
     }
     chooser = std::make_unique<juce::FileChooser>(save ? "Export tuned audio" : "Import an audio clip", location,
                                                   save ? "*.wav" : "*.wav;*.aif;*.aiff;*.flac;*.ogg");
@@ -793,16 +715,47 @@ void PitchlineEditor::chooseFile(bool save)
     });
 }
 
+bool PitchlineEditor::isInterestedInFileDrag(const juce::StringArray& files)
+{
+    return files.size() == 1 && juce::File(files[0]).hasFileExtension(audioExtensions) && !processor.busy.load();
+}
+
+void PitchlineEditor::fileDragEnter(const juce::StringArray&, int, int) { dropping = true; repaint(); }
+void PitchlineEditor::fileDragExit(const juce::StringArray&) { dropping = false; repaint(); }
+
+void PitchlineEditor::filesDropped(const juce::StringArray& files, int, int)
+{
+    dropping = false;
+    if (isInterestedInFileDrag(files))
+        processor.importClip(juce::File(files[0]));
+    repaint();
+}
+
+void PitchlineEditor::paintOverChildren(juce::Graphics& g)
+{
+    if (!dropping)
+        return;
+    const auto area = clipPlot->getBounds().toFloat();
+    g.setColour(background.withAlpha(0.72f));
+    g.fillRoundedRectangle(area, 12.0f);
+    g.setColour(white.withAlpha(0.8f));
+    g.drawRoundedRectangle(area.reduced(1.5f), 12.0f, 2.0f);
+    g.setFont(font(17.0f, true));
+    g.drawText("Drop to import audio", area.toNearestInt(), juce::Justification::centred);
+}
+
 bool PitchlineEditor::keyPressed(const juce::KeyPress& keyPress)
 {
-    if (!processor.clipView.load())
+    // Leave shortcuts such as Ctrl+S and Ctrl+Space to the host.
+    const auto mods = keyPress.getModifiers();
+    if (mods.isCommandDown() || mods.isCtrlDown() || mods.isAltDown())
         return false;
-    if (keyPress.getKeyCode() == juce::KeyPress::spaceKey)
+    if (keyPress.getKeyCode() == juce::KeyPress::spaceKey && play.isEnabled())
     {
         processor.togglePlayback();
         return true;
     }
-    if (keyPress.getTextCharacter() == 's')
+    if (keyPress.getTextCharacter() == 's' || keyPress.getTextCharacter() == 'S')
     {
         clipPlot->splitAtCursor();
         return true;
@@ -812,73 +765,76 @@ bool PitchlineEditor::keyPressed(const juce::KeyPress& keyPress)
 
 void PitchlineEditor::timerCallback()
 {
-    const bool show = processor.clipView.load();
-    if (clipPane.isVisible() != show)
-        showClip(show);
-    if (show)
-    {
-        const auto clip = processor.getClip();
-        clipPlot->setDocument(clip);
-        const auto active = processor.playing.load();
-        const auto locked = processor.busy.load();
-        const auto tuning = processor.correction();
-        const auto* note = clipPlot->selectedNote();
-        const double cursorTime = processor.playhead.load();
-        const auto* atCursor = clip ? clip->noteAt(cursorTime) : nullptr;
-        const bool canEdit = !locked && !tuning.polyphonic;
-        const bool canSplit = atCursor && cursorTime - atCursor->start >= pitchline::minimumNoteLength
-            && atCursor->end - cursorTime >= pitchline::minimumNoteLength;
-        play.setToggleState(active, juce::dontSendNotification);
-        play.setButtonText(active ? "Pause" : "Play");
-        play.setEnabled(clip != nullptr);
-        import.setEnabled(!locked);
-        exportWave.setEnabled(clip != nullptr && !locked);
-        split.setEnabled(canEdit && canSplit);
-        muteNote.setEnabled(canEdit && note != nullptr);
-        muteNote.setButtonText(note && note->muted ? "Unmute note" : "Mute note");
-        resetPitch.setEnabled(canEdit && note != nullptr && note->target >= 0);
-        key.enable(!tuning.polyphonic && tuning.scale != pitchline::Scale::chromatic);
-        scale.enable(!tuning.polyphonic);
-        clipFormants.setEnabled(!tuning.polyphonic);
-        for (size_t i = 0; i < 3; ++i)
-            clipKnobs[i].enable(!tuning.polyphonic);
-        const auto name = clip ? juce::String::fromUTF8(clip->recording->name.c_str()) : juce::String("No clip loaded");
-        const auto separator = juce::String::fromUTF8("  ·  ");
-        fileName.setText(clip ? name + separator + juce::String(clip->recording->duration(), 2) + " s" : name,
-                         juce::dontSendNotification);
-        const auto status = processor.status();
-        const auto hint = tuning.polyphonic ? "Transpose the full clip at its current timing and duration."
-            : clip && clip->notes.empty() ? "No stable note detected. Use Polyphonic shift for chords or a full mix."
+    const auto clip = processor.getClip();
+    clipPlot->setDocument(clip);
+    const bool active = processor.playing.load();
+    const bool linked = processor.hostPlayback.load();
+    const bool locked = processor.busy.load();
+    const auto transferState = processor.transferState();
+    using Transfer = PitchlineProcessor::TransferState;
+    const auto tuning = processor.correction();
+    const auto* note = clipPlot->selectedNote();
+    const auto cursorTime = processor.playhead.load();
+    clipPlot->followPlayhead(cursorTime, active || linked);
+    const auto* atCursor = clip ? clip->noteAt(cursorTime) : nullptr;
+    const bool vocal = !tuning.polyphonic;
+    const bool canEdit = !locked && vocal;
+    const bool canSnap = processor.value("grid") > 0.0f;
+    const bool canSplit = atCursor && cursorTime - atCursor->start >= pitchline::minimumNoteLength
+        && atCursor->end - cursorTime >= pitchline::minimumNoteLength;
+    play.setToggleState(active, juce::dontSendNotification);
+    play.setButtonText(active ? "Pause" : "Play");
+    play.setEnabled(clip != nullptr && !linked && transferState == Transfer::idle);
+    transfer.setButtonText(transferState == Transfer::recording ? "Finish transfer"
+                           : transferState == Transfer::armed ? "Cancel transfer" : "Transfer track");
+    transfer.setEnabled(!locked || transferState == Transfer::recording || transferState == Transfer::armed);
+    import.setEnabled(!locked);
+    exportWave.setEnabled(clip != nullptr && !locked);
+    key.setVisible(vocal);
+    key.enable(vocal && tuning.scale != pitchline::Scale::chromatic);
+    scale.setVisible(vocal);
+    grid.setVisible(vocal);
+    grid.enable(canEdit);
+    snapNotes.setVisible(vocal);
+    snapNotes.setEnabled(canEdit && canSnap && clip && !clip->notes.empty());
+    split.setVisible(vocal);
+    split.setEnabled(canEdit && canSplit);
+    muteNote.setVisible(vocal);
+    muteNote.setEnabled(canEdit && note != nullptr);
+    muteNote.setButtonText(note && note->muted ? "Unmute note" : "Mute note");
+    resetPitch.setVisible(vocal);
+    resetPitch.setEnabled(canEdit && note != nullptr && note->target >= 0);
+    clipFormants.setVisible(vocal);
+    for (size_t i = 0; i < 3; ++i)
+        clipKnobs[i].setVisible(vocal);
+    const bool capturedTempo = clip && clip->placement && clip->placement->bpm > 0.0;
+    clipKnobs[4].setVisible(vocal && !capturedTempo);
+    clipKnobs[4].enable(canEdit && canSnap);
+    noteStatus.setVisible(vocal && clip != nullptr);
+
+    const auto separator = juce::String::fromUTF8(" · ");
+    const auto name = clip ? juce::String::fromUTF8(clip->recording->name.c_str()) : juce::String();
+    fileName.setText(clip ? name + separator + juce::String(clip->recording->duration(), 2) + " s" : name,
+                     juce::dontSendNotification);
+    auto status = processor.status();
+    if (transferState == Transfer::recording)
+        status = "Transferring track audio. Stop the DAW or click Finish transfer.";
+    if (status.isEmpty() && clip)
+        status = tuning.polyphonic ? "Transpose the full recording while keeping its original timing."
+            : clip->notes.empty() ? "No stable notes detected. Choose Pitch Shift for chords or a full mix."
             : "Drag notes up or down to retune, left or right to move, or drag an edge to stretch.";
-        statusText.setText(status.isEmpty() ? juce::String(hint) : status, juce::dontSendNotification);
-        noteStatus.setText(note && !tuning.polyphonic ? noteName(pitchline::targetNote(*note, tuning)) + separator
-            + juce::String(note->start, 3) + juce::String::fromUTF8("–") + juce::String(note->end, 3) + " s"
-            : juce::String("NOTE EDITING"), juce::dontSendNotification);
-        clipPlot->repaint();
-    }
-    else
+    if (vocal && capturedTempo && canSnap && !locked)
+        status += separator + juce::String(clip->placement->bpm, 1) + " BPM at transfer";
+    statusText.setText(status, juce::dontSendNotification);
+    noteStatus.setText(note && vocal ? pitchName(soundingPitch(*note, tuning)) + separator
+        + juce::String(note->start, 3) + juce::String::fromUTF8("–") + juce::String(note->end, 3) + " s"
+        : juce::String(), juce::dontSendNotification);
+    if (vocal != showingVocal)
     {
-        const bool grain = processor.value("mode") > 0.5f;
-        const int timing = int(processor.value("timing"));
-        const bool hostClock = timing != 1 && processor.displayBpm.load() > 0.0;
-        shapeKnobs[6].enable(!hostClock);
-        shapeKnobs[7].enable(!grain);
-        shapeKnobs[8].enable(grain);
-        shapeFormants.setEnabled(!grain);
-        oneShot.setEnabled(!hostClock || timing != 0);
-        restart.setEnabled(!hostClock || timing != 0);
-        cycle.enable(timing != 1);
-        const auto current = processor.curve();
-        for (size_t i = 0; i < shapes.size(); ++i)
-        {
-            const auto preset = pitchline::pattern(int(i));
-            const bool matches = std::equal(current.begin(), current.end(), preset.begin(), [](float a, float b) {
-                return std::abs(a - b) < 1.0e-6f;
-            });
-            shapes[i].setToggleState(matches, juce::dontSendNotification);
-        }
-        shapePlot->repaint();
+        showingVocal = vocal;
+        resized();
     }
+    clipPlot->repaint();
     repaint(0, 0, getWidth(), 76);
 }
 
@@ -886,7 +842,6 @@ void PitchlineEditor::paint(juce::Graphics& g)
 {
     g.fillAll(background);
     const int width = getWidth(), height = getHeight();
-    const bool show = processor.clipView.load();
     g.setColour(header);
     g.fillRoundedRectangle(15.0f, 13.0f, float(width - 30), 59.0f, 12.0f);
     static const auto icon = juce::Drawable::createFromImageData(PitchlineBrand::icon_svg, PitchlineBrand::icon_svgSize);
@@ -895,71 +850,48 @@ void PitchlineEditor::paint(juce::Graphics& g)
     g.setFont(font(24.0f, true));
     g.setColour(ink);
     g.drawText("pitchline", 77, 21, 150, 41, juce::Justification::centredLeft);
-    const auto tempo = processor.displayBpm.load();
-    const auto readout = show ? juce::String(processor.playhead.load(), 2) + " s"
-        : (tempo > 0.0 ? juce::String(tempo, 1) + " BPM   /   " : juce::String())
-            + juce::String(processor.displayPitch.load(), 2) + " st";
     g.setFont(font(12.0f, true));
     g.setColour(silver);
-    g.drawText(readout, width - 255, 23, 218, 38, juce::Justification::centredRight);
-
-    if (!show)
-    {
-        caption(g, "STARTING POINTS", {22, 86, 160, 20});
-        roundedPanel(g, {15.0f, float(height - 138), float(width - 30), 108.0f});
-        caption(g, juce::String::fromUTF8("Curve values add to PITCH and FINE. The result is limited to ±24 semitones."),
-                {22, height - 27, 800, 19});
-    }
-    else
-    {
-        caption(g, "AUDIO CLIP", {22, 86, 130, 20});
-        roundedPanel(g, {15.0f, float(height - 138), float(width - 30), 108.0f});
-    }
+    g.drawText(juce::String(processor.playhead.load(), 2) + " s", width - 160, 23, 121, 38,
+               juce::Justification::centredRight);
+    roundedPanel(g, {15.0f, float(height - 143), float(width - 30), 113.0f});
 }
 
 void PitchlineEditor::resized()
 {
     const int width = getWidth(), height = getHeight();
-    shapeTab.setBounds(width / 2 - 104, 26, 100, 33);
-    clipTab.setBounds(width / 2 + 4, 26, 100, 33);
-    for (auto* pane : {&shapePane, &clipPane})
-        pane->setBounds(0, 80, width, height - 80);
-    const int paneHeight = height - 80;
-    shapePlot->setBounds(15, 76, width - 30, paneHeight - 225);
-    clipPlot->setBounds(shapePlot->getBounds());
+    clipPlot->setBounds(15, 150, width - 30, height - 306);
 
-    const int patternWidth = (width - 456) / int(shapes.size());
-    for (size_t i = 0; i < shapes.size(); ++i)
-        shapes[i].setBounds(22 + int(i) * patternWidth, 29, std::min(patternWidth - 7, 124), 32);
-    clock.layout({width - 415, 9, 137, 53});
-    cycle.layout({width - 269, 9, 107, 53});
-    span.layout({width - 153, 9, 131, 53});
+    int x = 22;
+    const auto addButton = [&](juce::Button& button, int buttonWidth)
+    {
+        button.setBounds(x, 102, buttonWidth, 32);
+        x += buttonWidth + 8;
+    };
+    if (processor.canTransfer())
+        addButton(transfer, 115);
+    addButton(import, 106);
+    addButton(play, 68);
+    addButton(loop, 63);
+    addButton(exportWave, 101);
+    fileName.setBounds(x + 4, 102, width - 422 - x, 32);
+    clipMode.layout({width - 416, 82, 122, 54});
+    key.layout({width - 285, 82, 57, 54});
+    scale.layout({width - 219, 82, 88, 54});
+    zoom.layout({width - 122, 82, 100, 54});
 
-    const int knobY = paneHeight - 131;
-    const int knobWidth = (width - 282) / int(shapeKnobs.size());
-    for (size_t i = 0; i < shapeKnobs.size(); ++i)
-        shapeKnobs[i].layout({22 + int(i) * knobWidth, knobY, knobWidth, 89});
-    algorithm.layout({width - 244, knobY, 102, 53});
-    shapeFormants.setBounds(width - 244, knobY + 59, 156, 27);
-    oneShot.setBounds(width - 132, knobY + 2, 109, 23);
-    restart.setBounds(width - 132, knobY + 28, 107, 24);
-
-    import.setBounds(22, 29, 114, 32);
-    play.setBounds(144, 29, 76, 32);
-    exportWave.setBounds(228, 29, 105, 32);
-    fileName.setBounds(346, 29, width - 814, 32);
-    clipMode.layout({width - 461, 9, 149, 53});
-    key.layout({width - 303, 9, 59, 53});
-    scale.layout({width - 235, 9, 101, 53});
-    zoom.layout({width - 125, 9, 103, 53});
-
-    const int clipWidth = (width - 520) / int(clipKnobs.size());
+    const int knobY = height - 135;
+    const int knobWidth = (width - 544) / int(clipKnobs.size());
     for (size_t i = 0; i < clipKnobs.size(); ++i)
-        clipKnobs[i].layout({23 + int(i) * clipWidth, knobY, clipWidth, 89});
-    clipFormants.setBounds(width - 494, knobY + 50, 150, 30);
-    noteStatus.setBounds(width - 352, knobY + 7, 315, 23);
-    split.setBounds(width - 352, knobY + 44, 112, 32);
-    muteNote.setBounds(width - 232, knobY + 44, 100, 32);
-    resetPitch.setBounds(width - 124, knobY + 44, 101, 32);
-    statusText.setBounds(18, paneHeight - 28, width - 35, 20);
+        clipKnobs[i].layout({23 + int(i) * knobWidth, knobY, knobWidth, 93});
+    if (!showingVocal)
+        clipKnobs[3].layout({23, knobY, knobWidth, 93});
+    grid.layout({width - 512, knobY, 85, 52});
+    snapNotes.setBounds(width - 418, knobY + 20, 87, 32);
+    clipFormants.setBounds(width - 512, knobY + 59, 155, 27);
+    noteStatus.setBounds(width - 313, knobY + 7, 286, 23);
+    split.setBounds(width - 313, knobY + 43, 110, 32);
+    muteNote.setBounds(width - 195, knobY + 43, 86, 32);
+    resetPitch.setBounds(width - 101, knobY + 43, 80, 32);
+    statusText.setBounds(18, height - 27, width - 35, 20);
 }
